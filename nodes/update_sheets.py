@@ -172,11 +172,8 @@ Return: table_schema, sheet_id, rows_updated, rows_added."""
             "status_comment": table_row.get("status_comment", "No assessment"),
             # Legacy fields for backward compatibility
             "compliance": {
-                "template_complete": vep.compliance.template_complete,
-                "all_sigs_signed_off": vep.compliance.all_sigs_signed_off,
-                "vep_merged": vep.compliance.vep_merged,
+                "tracker_closed": vep.compliance.tracker_closed,
                 "prs_linked": vep.compliance.prs_linked,
-                "docs_pr_created": vep.compliance.docs_pr_created,
             },
             "activity_days_since_update": vep.activity.days_since_update,
             "milestone_status": vep.current_milestone.status if vep.current_milestone else None,

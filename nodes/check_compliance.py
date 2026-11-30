@@ -46,8 +46,6 @@ FETCH TASKS for each VEP:
    - pr_state: "open", "merged", "closed"
    - pr_number: int
    - pr_url: str
-   - has_lgtm: bool (has LGTM comment or approval)
-   - has_approved_label: bool
    - reviewers: list of usernames who reviewed
 
 2. Check tracking issue labels:
@@ -82,7 +80,7 @@ Return context_updates with the raw compliance data for each VEP."""
 {json.dumps(context, indent=2, default=str)}
 
 For each VEP, use GitHub MCP tools to fetch PR/issue details and return context_updates with:
-- pr_state, pr_number, has_lgtm, has_approved_label, reviewers
+- pr_state, pr_number, reviewers
 - sig_labels, release_labels, other_labels
 - implementation_prs, docs_pr
 - has_motivation_section, has_design_section, has_api_section, has_test_plan"""

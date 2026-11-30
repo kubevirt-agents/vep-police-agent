@@ -18,6 +18,7 @@ import nodes.fetch_veps as fetch_veps_module
 import services.graphql_client as graphql_module
 import services.indexer as indexer_module
 from services.response_models import AnalyzeAttentionResponse
+from state import VEPCompliance
 
 TS = "2026-11-01T00:00:00+00:00"
 AGENT_FIELDS = {"Agent Urgency", "Agent Comment", "Proposal PRs", "Impl PRs"}
@@ -197,3 +198,18 @@ def test_closed_tracker_is_not_reported_as_merged_proposal(monkeypatch):
     attention = analyze_module._generic_fallback_attention(vep, "design", {}, None)
 
     assert [r["text"] for r in attention["attention_reasons"]] == ["No proposal PR found."]
+
+
+def test_state_cache_written_before_tracker_rename_still_loads():
+    # State caches from before the rename store the tracker-closed fact as
+    # vep_merged, alongside keys this model no longer has.
+    legacy = {
+        "template_complete": True, "all_sigs_signed_off": False,
+        "vep_merged": True, "prs_linked": True,
+        "docs_pr_created": False, "labels_valid": True,
+    }
+
+    compliance = VEPCompliance(**legacy)
+
+    assert (compliance.tracker_closed, compliance.prs_linked,
+            compliance.labels_valid) == (True, True, True)

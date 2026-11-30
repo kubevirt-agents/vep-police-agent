@@ -10,6 +10,7 @@ No LLM involved - pure data mapping and GraphQL.
 from datetime import UTC, datetime
 from typing import Any
 
+from config.config import AGENT_BOARD_FIELDS
 from nodes.alert_formatting import board_field_values
 from services.graphql_client import (
     clear_project_item_fields,
@@ -97,7 +98,7 @@ def update_project_board_node(state: VEPState) -> Any:
     fields_meta = metadata["fields"]
 
     # Verify the expected fields exist on the board
-    expected_fields = ["Agent Urgency", "Agent Comment", "Proposal PRs", "Impl PRs"]
+    expected_fields = list(AGENT_BOARD_FIELDS)
     missing = [f for f in expected_fields if f not in fields_meta]
     if missing:
         log(f"Missing expected fields on project board: {missing}. "

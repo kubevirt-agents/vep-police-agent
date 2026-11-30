@@ -43,10 +43,7 @@ def _vep(analysis=None, **kwargs):
         "analysis": analysis,
         "implementation_prs": [],
         "enhancement_prs": [],
-        "compliance": SimpleNamespace(
-            vep_merged=False, template_complete=True, all_sigs_signed_off=True,
-            prs_linked=True, docs_pr_created=True, labels_valid=True,
-        ),
+        "compliance": SimpleNamespace(tracker_closed=False, prs_linked=True, labels_valid=True),
         "activity": SimpleNamespace(days_since_update=1, review_lag_days=None),
         "context": SimpleNamespace(deadline={}),
         "current_milestone": SimpleNamespace(promotion_phase="Net New", status="Tracked"),
@@ -110,7 +107,7 @@ class TestAllMergedShortcut:
         vep = _vep(
             analysis={"attention": _attention("needs_attention")},
             implementation_prs=[SimpleNamespace(state="merged"), SimpleNamespace(state="closed")],
-            compliance=SimpleNamespace(vep_merged=True),
+            compliance=SimpleNamespace(tracker_closed=True),
             context=SimpleNamespace(deadline={"ef_passed": True, "cf_passed": True}),
         )
         _apply_all_merged_shortcut(vep, "development", None)

@@ -324,8 +324,8 @@ def _generic_fallback_attention(
 
     if release_phase == "design":
         has_proposal_pr = bool(vep.enhancement_prs)
-        proposal_merged = any(pr.state == "merged" or pr.merged for pr in vep.enhancement_prs) if has_proposal_pr else False
-        vep_merged = getattr(vep.compliance, 'vep_merged', False) or vep.context.deadline.get("vep_merged", False)
+        proposal_merged = any(pr.state == "merged" for pr in vep.enhancement_prs)
+        vep_merged = vep.context.deadline.get("vep_merged", False)
 
         if vep_merged or proposal_merged:
             return {
@@ -420,9 +420,10 @@ def _apply_all_merged_shortcut(vep, release_phase: str, release_cutoff: datetime
         return
 
     old_level = attn.get("attention_level")
-    vep_merged = getattr(vep.compliance, 'vep_merged', False) or vep.context.deadline.get("vep_merged", False)
+    tracker_closed = vep.compliance.tracker_closed
+    vep_merged = vep.context.deadline.get("vep_merged", False)
     past_freeze = vep.context.deadline.get("ef_passed", False) or vep.context.deadline.get("cf_passed", False)
-    summary = "All implementation PRs are merged." + (" VEP is fully landed." if (vep_merged or past_freeze) else "")
+    summary = "All implementation PRs are merged." + (" VEP is fully landed." if (tracker_closed or vep_merged or past_freeze) else "")
 
     _set_vep_attention(vep, {
         "attention_level": AttentionLevel.OK,
@@ -541,7 +542,7 @@ RELEASE CONTEXT:
   (days_into_phase / days_left_in_phase / fraction_through_phase 0.0-1.0 / next_freeze = the upcoming freeze;
    use these to calibrate attention - the SAME state is healthy early in a phase and alarming late in it)
 - Deadlines: {json.dumps(release_deadlines, default=str)}
-- Board VEPs: {len(board_veps)} VEPs tracked on project board
+- Board VEPs: {len(board_veps)} VEPs on the project board
 - Phase-specific risks detected: {len(phase_risks)}
 
 GOVERNANCE MODEL (authoritative reference - anchor your reasoning to this):
@@ -550,7 +551,7 @@ GOVERNANCE MODEL (authoritative reference - anchor your reasoning to this):
 INPUT: Each VEP has raw context data from fetch nodes:
 - context.deadline: {{days_until_ef, days_until_cf, ef_passed, cf_passed, vep_merged, target_release}}
 - context.activity: {{last_issue_update, last_pr_update, days_since_update, recent_comments, recent_commits}}
-- context.compliance: {{pr_state, has_lgtm, has_approved_label, sig_labels, implementation_prs, template sections}}
+- context.compliance: {{pr_state, sig_labels, implementation_prs, template sections}}
 - context.exceptions: {{exception_issue_number, exception_issue_state, has_post_ef_commits, has_post_cf_commits}}
 - context.phase_risks: {{has_risks, phase, proposal_pr, stale_impl_prs, missing_impl_prs, days_to_deadline, risk_level}}
 - During the design phase each VEP carries "impl_pr_summary" instead of implementation_prs:
@@ -563,6 +564,8 @@ INPUT: Each VEP has raw context data from fetch nodes:
   This is GROUND-TRUTH reviewer sentiment - prefer it over guessing from staleness alone.
 - tracking_issue (when populated) carries the VEP's own stated plan/criteria in its body - use it
   to judge whether delivered work covers what was promised.
+- current_milestone.status / target_stage / promotion_phase are the board's human-set fields.
+  "unset" / "unknown" mean the field is empty on the board.
 
 YOUR ANALYSIS TASKS:
 
@@ -577,7 +580,7 @@ YOUR ANALYSIS TASKS:
    - Consider activity relative to deadline proximity
 
 3. COMPLIANCE CHECK:
-   - Flag missing approvals (no LGTM, no approved label)
+   - Flag missing approvals (implementation PR carries no lgtm or approved label)
    - Check for missing SIG labels
    - Identify incomplete template sections
    - Note implementation PR status

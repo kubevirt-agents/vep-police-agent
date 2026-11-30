@@ -3,7 +3,7 @@
 AI-powered governance agent for monitoring KubeVirt [Virtualization Enhancement Proposals](https://github.com/kubevirt/enhancements) (VEPs).
 
 **What it does:**
-- Maintains a [Google Sheet dashboard](https://docs.google.com/spreadsheets/d/12evICwzi3Hpkbc3vWLp6pKEQNz7G3yFblWP2b764et4) and a [GitHub Project board](https://github.com/orgs/kubevirt/projects/21) with real-time VEP status.
+- Maintains a [Google Sheet dashboard](https://docs.google.com/spreadsheets/d/12evICwzi3Hpkbc3vWLp6pKEQNz7G3yFblWP2b764et4) and a [GitHub Project board](https://github.com/orgs/kubevirt/projects/23) with real-time VEP status.
 - Sends Slack alerts ([#kubevirt-vep-agent-alerts](https://cloud-native.slack.com/archives/C0A99UAFW1M) channel on the CNCF Slack)
 - Send email summaries.
   - currently only to iholder101. Will resolve this limitation moving forward.
@@ -11,7 +11,7 @@ AI-powered governance agent for monitoring KubeVirt [Virtualization Enhancement 
 
 **Key capabilities:**
 - Discovers VEPs from GitHub issues, PRs, and docs.
-- Monitors compliance (SIG sign-offs, template completeness).
+- Monitors compliance (SIG labels, template completeness).
 - Tracks Enhancement Freeze (EF) and Code Freeze (CF) deadlines.
 - Flags inactive VEPs and escalates persistent issues.
 - Runs continuously or as one-shot (for cron jobs).
@@ -94,6 +94,9 @@ graph TD
 **Flow Summary:**
 1. `scheduler` coordinates all operations on configurable intervals.
 2. `fetch_veps` discovers VEPs from GitHub and returns to scheduler.
+   - VEPs are named by tracking issue number (`vep-0525` for tracker #525, even if its title names another number).
+   - Human-set board fields pass through as set: an empty Status stays `unset`, an empty Target Stage or Promotion Phase stays `unknown`.
+   - The four agent-owned board fields (Agent Urgency, Agent Comment, Proposal PRs, Impl PRs) hold the agent's own previous output and are never read back as input.
 3. Scheduler routes to `run_monitoring`, which fans out to five parallel check nodes (deadlines, activity, compliance, exceptions, phase risks) using the fast model.
 4. `merge_vep_updates` combines context data (deterministic, no LLM).
 5. `analyze_combined` (heavy model) does cross-domain reasoning and generates alerts, anchored to `docs/governance-model.md` (phase playbook, graduated-work rule, and policy rules) and a temporal-context object (cycle phase, days into/left in phase, next freeze) that calibrates urgency to where the cycle stands. Uses the previous release's code freeze date to distinguish current-release vs previous-release PRs - VEPs with only old PRs are flagged instead of shown as complete, except when the targeted stage's design already merged and its implementation landed or is progressing (then the VEP is on track).

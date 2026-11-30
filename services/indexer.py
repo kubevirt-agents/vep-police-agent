@@ -2410,7 +2410,8 @@ def index_project_board_items(version: str | None = None) -> dict[int, dict[str,
 
     Fetches all VEPs from the project board for the given release version,
     including all custom field metadata (Status, Priority, dates, etc.).
-    Also extracts implementation PR references from issue bodies and text fields.
+    Also extracts implementation PR references from issue bodies and
+    human-maintained text fields (never from the agent-owned fields).
 
     Args:
         version: Release version string (e.g., "v1.8" or "1.8").
@@ -2424,6 +2425,7 @@ def index_project_board_items(version: str | None = None) -> dict[int, dict[str,
         Empty dict if board cannot be fetched.
     """
     from config import get_project_board_for_version
+    from config.config import AGENT_BOARD_FIELDS
     from services.graphql_client import get_veps_from_project_board
 
     log(f"Indexing project board items for version: {version}", node="indexer")
@@ -2451,10 +2453,10 @@ def index_project_board_items(version: str | None = None) -> dict[int, dict[str,
             if body:
                 impl_prs.extend(_parse_impl_prs_from_text(body))
 
-            # Also check text fields (Notes, Implementation PRs, etc.)
+            # Also check human-maintained text fields (Notes, etc.)
             fields = vep_data.get("fields", {})
-            for field_value in fields.values():
-                if isinstance(field_value, str):
+            for field_name, field_value in fields.items():
+                if field_name not in AGENT_BOARD_FIELDS and isinstance(field_value, str):
                     impl_prs.extend(_parse_impl_prs_from_text(field_value))
 
             # Deduplicate by PR number

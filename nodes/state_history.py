@@ -176,8 +176,6 @@ def extract_vep_summary(vep_data: dict[str, Any]) -> dict[str, Any]:
         "milestone_status": vep_data.get("current_milestone", {}).get("status"),
         "exception_phase": vep_data.get("current_milestone", {}).get("exception_phase"),
         "compliance": {
-            "vep_merged": vep_data.get("compliance", {}).get("vep_merged"),
-            "all_sigs_signed_off": vep_data.get("compliance", {}).get("all_sigs_signed_off"),
             "labels_valid": vep_data.get("compliance", {}).get("labels_valid"),
         },
         "analysis_risk_level": vep_data.get("analysis", {}).get("risk_level"),

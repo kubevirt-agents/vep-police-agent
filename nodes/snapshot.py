@@ -23,11 +23,8 @@ OUTPUT_DIR = Path(__file__).parent.parent / "output"
 
 # Compliance field display names -> VEPCompliance attribute names
 _COMPLIANCE_FIELDS = {
-    "template": "template_complete",
-    "sigs-signed-off": "all_sigs_signed_off",
-    "vep-merged": "vep_merged",
+    "tracker-closed": "tracker_closed",
     "prs-linked": "prs_linked",
-    "docs-pr": "docs_pr_created",
     "labels": "labels_valid",
 }
 
@@ -304,11 +301,7 @@ def _format_pr_list(prs) -> list[dict[str, Any]]:
     sorted_prs = sorted(prs, key=lambda p: p.number)
     result = []
     for pr in sorted_prs:
-        state = "unknown"
-        if pr.merged:
-            state = "merged"
-        elif pr.state:
-            state = pr.state.lower()
+        state = pr.state.lower() if pr.state else "unknown"
         result.append({"number": pr.number, "state": state})
     return result
 

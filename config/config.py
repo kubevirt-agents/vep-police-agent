@@ -17,7 +17,12 @@ VERSION_PROJECT_BOARDS: dict[str, int] = {
     "1.8": 19,
     "1.9": 21,
     "1.10": 22,
+    "1.11": 23,
 }
+
+# Board text fields the agent writes every cycle. They hold the agent's own
+# previous output, so they are never read back as input.
+AGENT_BOARD_FIELDS: tuple[str, ...] = ("Agent Urgency", "Agent Comment", "Proposal PRs", "Impl PRs")
 
 # Model configuration per node type
 # Architecture: fetch nodes use lightweight LLM to gather data, analysis nodes use powerful LLM to reason

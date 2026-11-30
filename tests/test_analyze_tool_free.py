@@ -31,10 +31,7 @@ def _make_vep(tracking_issue_id: int, name: str) -> VEPInfo:
             version="v1.10", status="Tracked", promotion_phase="Net New",
             exception_phase="None", target_stage="Beta", all_code_prs_merged=False,
         ),
-        compliance=VEPCompliance(
-            template_complete=True, all_sigs_signed_off=True, vep_merged=False,
-            prs_linked=True, docs_pr_created=True, labels_valid=True,
-        ),
+        compliance=VEPCompliance(tracker_closed=False, prs_linked=True, labels_valid=True),
         activity=VEPActivity(last_activity=datetime.now(UTC), days_since_update=1),
         tracking_issue=None,
         analysis={},

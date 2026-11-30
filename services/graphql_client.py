@@ -71,7 +71,7 @@ query($orgName: String!, $projectNumber: Int!, $cursor: String) {
               }
             }
           }
-          fieldValues(first: 20) {
+          fieldValues(first: 50) {
             nodes {
               __typename
               ... on ProjectV2ItemFieldSingleSelectValue {

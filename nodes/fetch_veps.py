@@ -8,7 +8,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
-from config.config import DEFAULT_RELEASE, KNOWN_SIGS
+from config.config import AGENT_BOARD_FIELDS, DEFAULT_RELEASE, KNOWN_SIGS
 from services.attribution import resolve_impl_pr_ownership
 from services.indexer import create_indexed_context
 from services.utils import log
@@ -127,16 +127,11 @@ def _create_vep_from_board_item(
     if not issue:
         log(f"No issue found for board VEP #{tracking_issue_id}, using board data only", node="fetch_veps", level="DEBUG")
 
-    # Extract VEP number from title or board data
     title = board_vep.get("title") or (issue.get("title") if issue else "Unknown VEP")
-    vep_number = _extract_vep_number_from_text(title)
-    if not vep_number:
-        # Fallback: use tracking issue number
-        vep_number = f"vep-{int(tracking_issue_id):04d}"
-
-    # Get VEP file for this VEP number
-    vep_number_int = int(vep_number.split("-")[1]) if "-" in vep_number else None
-    vep_file = vep_files_by_number.get(vep_number_int) if vep_number_int else None
+    # The VEP number is the tracking issue number. Titles can name another
+    # number (tracker #525 is titled "VEP 519: ...").
+    vep_number = f"vep-{tracking_issue_id:04d}"
+    vep_file = vep_files_by_number.get(tracking_issue_id)
 
     # Parse owner (issue assignee/author > board assignee > unknown)
     owner = "unknown"
@@ -147,12 +142,14 @@ def _create_vep_from_board_item(
         if assignees and len(assignees) > 0:
             owner = assignees[0] if isinstance(assignees[0], str) else assignees[0].get("login", "unknown")
 
+    board_fields = board_vep.get("fields", {})
+
     # Parse SIG from labels
-    labels = issue.get("labels", []) if issue else board_vep.get("labels", [])
+    labels = issue.get("labels", []) if issue else board_fields.get("Labels", [])
     owning_sig = _parse_sig_from_labels(labels)
 
-    # Parse status
-    status = issue.get("state", "open") if issue else board_vep.get("status", "open")
+    # Tracking issue state, "open" or "closed" (the board reports it upper-case)
+    status = issue.get("state", "open") if issue else board_vep["state"].lower()
 
     # Parse timestamps
     created_at = datetime.fromisoformat(issue.get("created_at")) if issue and issue.get("created_at") else datetime.now(UTC)
@@ -174,36 +171,31 @@ def _create_vep_from_board_item(
         if parsed_release:
             target_release = parsed_release
 
-    # Build milestone (from board fields or defaults)
-    # Board custom fields are stored in board_vep["fields"] dict
-    board_fields = board_vep.get("fields", {})
-    milestone_status = board_fields.get("Status", "Tracked")
+    # Build milestone from the human-set board fields. An empty field stays
+    # "unset" / "unknown" - a guessed value would be presented as fact.
+    milestone_status = board_fields.get("Status")
 
     # Skip VEPs that are removed from milestone or completed
     if milestone_status in ["Removed from Milestone", "Complete"]:
         log(f"Skipping VEP #{tracking_issue_id} ({title}) - status: {milestone_status}", node="fetch_veps", level="DEBUG")
         return None
 
-    promotion_phase = board_fields.get("Promotion Phase", "Net New")
+    promotion_phase = board_fields.get("Promotion Phase")
     exception_phase = board_fields.get("Exception Phase", "None")
-    target_stage = board_fields.get("Target Stage", "Alpha")
+    target_stage = board_fields.get("Target Stage")
 
     current_milestone = VEPMilestone(
         version=current_release or "unknown",
-        status=milestone_status if milestone_status in ['Proposed for consideration', 'Tracked', 'Unchanged', 'Removed from Milestone', 'Exception Required', 'At risk', 'Complete'] else 'Tracked',
-        promotion_phase=promotion_phase if promotion_phase in ['Net New', 'Remaining', 'Graduating', 'Deprecation'] else 'Net New',
+        status=milestone_status if milestone_status in ['Proposed for consideration', 'Tracked', 'Unchanged', 'Removed from Milestone', 'Exception Required', 'At risk', 'Complete'] else 'unset',
+        promotion_phase=promotion_phase if promotion_phase in ['Net New', 'Remaining', 'Graduating', 'Deprecation'] else 'unknown',
         exception_phase=exception_phase if exception_phase in ['Accepted', 'Pending', 'Rejected', 'Completed', 'None'] else 'None',
-        target_stage=target_stage if target_stage in ['Alpha', 'Beta', 'Stable', 'Deprecation/Removal'] else 'Alpha',
+        target_stage=target_stage if target_stage in ['Alpha', 'Beta', 'Stable', 'Deprecation/Removal'] else 'unknown',
         all_code_prs_merged=False  # Will be determined by analyze_combined
     )
 
-    # Build compliance (defaults - will be checked by check_compliance node)
     compliance = VEPCompliance(
-        template_complete=True,  # Assume true until checked
-        all_sigs_signed_off=False,
-        vep_merged=status == "closed",
+        tracker_closed=status == "closed",
         prs_linked=len(board_vep.get("impl_prs", [])) > 0,
-        docs_pr_created=False,
         labels_valid=owning_sig != "unknown"
     )
 
@@ -256,7 +248,10 @@ def _create_vep_from_board_item(
         enhancement_prs=[],  # Will be populated by other nodes
         implementation_prs=implementation_prs,
         target_release=target_release,
-        board_fields=board_vep  # Store all board fields for reference
+        board_fields={
+            **board_vep,
+            "fields": {k: v for k, v in board_fields.items() if k not in AGENT_BOARD_FIELDS},
+        },
     )
 
     return vep_info
