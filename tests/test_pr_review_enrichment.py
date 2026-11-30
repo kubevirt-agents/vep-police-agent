@@ -38,16 +38,12 @@ def _comment(author: str, created_at: datetime) -> dict:
     return {"author": {"login": author}, "createdAt": _iso(created_at)}
 
 
-def _dismissal(created_at: datetime) -> dict:
-    return {"__typename": "ReviewDismissedEvent", "createdAt": _iso(created_at)}
-
-
 class TestChangesRequestedAddressed:
     def test_changes_requested_then_newer_commit_is_addressed(self):
         cr_at = NOW - timedelta(days=5)
         commit_at = NOW - timedelta(days=2)
         payload = {
-            "latestReviews": {"nodes": [_review("alice", "CHANGES_REQUESTED", cr_at)]},
+            "reviews": {"nodes": [_review("alice", "CHANGES_REQUESTED", cr_at)]},
             "commits": {"nodes": [_commit_node(commit_at)]},
         }
 
@@ -61,7 +57,7 @@ class TestChangesRequestedAddressed:
         cr_at = NOW - timedelta(days=5)
         old_commit_at = NOW - timedelta(days=10)
         payload = {
-            "latestReviews": {"nodes": [_review("alice", "CHANGES_REQUESTED", cr_at)]},
+            "reviews": {"nodes": [_review("alice", "CHANGES_REQUESTED", cr_at)]},
             "commits": {"nodes": [_commit_node(old_commit_at)]},
         }
 
@@ -74,8 +70,10 @@ class TestChangesRequestedAddressed:
         cr_at = NOW - timedelta(days=5)
         dismissed_at = NOW - timedelta(days=3)
         payload = {
-            "latestReviews": {"nodes": [_review("alice", "CHANGES_REQUESTED", cr_at)]},
-            "timelineItems": {"nodes": [_dismissal(dismissed_at)]},
+            "reviews": {"nodes": [
+                _review("alice", "CHANGES_REQUESTED", cr_at),
+                _review("alice", "DISMISSED", dismissed_at),
+            ]},
         }
 
         signals = derive_pr_conversation_signals(payload, NOW)
@@ -88,7 +86,7 @@ class TestCountsAndAggregate:
     def test_mixed_approved_and_changes_requested_counts(self):
         cr_at = NOW - timedelta(days=5)
         payload = {
-            "latestReviews": {
+            "reviews": {
                 "nodes": [
                     _review("alice", "CHANGES_REQUESTED", cr_at),
                     _review("bob", "APPROVED", NOW - timedelta(days=1)),
@@ -118,7 +116,7 @@ class TestLastCommentAndStaleness:
                     _comment("kubevirt-bot", bot_comment_at),
                 ]
             },
-            "latestReviews": {"nodes": [_review("erin", "APPROVED", review_at)]},
+            "reviews": {"nodes": [_review("erin", "APPROVED", review_at)]},
         }
 
         signals = derive_pr_conversation_signals(payload, NOW)
@@ -169,7 +167,7 @@ class TestEmptyAndMissingNodes:
 
     def test_missing_nested_nodes_do_not_raise(self):
         payload = {
-            "latestReviews": {},
+            "reviews": {},
             "commits": None,
             "comments": {"nodes": None},
             "timelineItems": {"nodes": [{"__typename": "IssueComment"}]},
