@@ -12,14 +12,18 @@ Attribution rules (WS1 redesign):
   self-declared reference and the tracking issue's own enumerated PR list.
   When only one side speaks it is trusted; on an unreciprocated conflict the
   PR's own reference wins and the conflict is surfaced (see ``resolve_impl_owner``).
-- Title-based "VEP N" matching is NOT used for attribution: it truncates
-  sub-VEPs (e.g. "VEP 25.1" -> 25) and collides siblings onto one number.
+- A "VEP N" title counts only when the body has no keyword declaration
+  ("Tracking issue: ..."), and only for whole numbers: a sub-VEP title
+  ("VEP 25.1") would truncate to 25 and collide siblings onto one number.
 """
 
 import re
 
 # Literal placeholder left in unfilled PR templates - never a real reference.
 PLACEHOLDER_REF = "<vep_tracking_issue_number>"
+# The enhancements PR template's example tracking link, sometimes left behind
+# when an author deletes only part of its comment. #2 is a PR, not a VEP.
+TEMPLATE_EXAMPLE_REF = r"github\.com/kubevirt/enhancements/pull/2(?!\d)"
 
 
 def _strip_markdown(text: str) -> str:
@@ -37,17 +41,27 @@ def extract_tracking_issue(title: str, body: str) -> int | None:
 
     Priority order (explicit declarations beat generic URL scanning):
       1. Keyword declaration with inline number:  "Tracking issue: #399"
-      2. Keyword declaration with an issue URL:   "Tracking issue: .../issues/399"
+      2. Keyword declaration with an enhancements issue or pull URL, or a
+         short form: "Tracking issue: .../issues/399", ".../pull/399",
+         "kubevirt/enhancements#424242" or "enhancements#424242"
       3. "VEP N" in the title, whole numbers only (sub-VEPs "VEP N.M" skipped)
       4. Generic close keyword:                   "closes #399"
       5. Any enhancements issue URL (least reliable; this is the signal the
          kubevirt approved-vep bot keys on for implementation PRs)
+      6. Any short-form reference:                "kubevirt/enhancements#424242"
+         or "enhancements#424242"
 
-    Markdown emphasis around keywords is tolerated; the literal
-    ``<vep_tracking_issue_number>`` template placeholder is rejected.
+    HTML comments are dropped first. They are invisible on GitHub and hold the
+    PR templates' instructions and example links, and the enhancements
+    template puts one between "Tracking issue:" and the number. Markdown
+    emphasis around keywords is tolerated. The literal
+    ``<vep_tracking_issue_number>`` template placeholder and the enhancements
+    template's example link are rejected.
     """
     clean_title = _strip_markdown(title)
-    text = _strip_markdown(f"{title or ''} {body or ''}").replace(PLACEHOLDER_REF, " ")
+    body = re.sub(r"<!--.*?-->", " ", body or "", flags=re.DOTALL)
+    text = _strip_markdown(f"{title or ''} {body}").replace(PLACEHOLDER_REF, " ")
+    text = re.sub(TEMPLATE_EXAMPLE_REF, " ", text)
     if not text.strip():
         return None
 
@@ -62,10 +76,12 @@ def extract_tracking_issue(title: str, body: str) -> int | None:
         if match:
             return int(match.group(1))
 
-    # 2. Keyword declaration followed by an issue URL.
+    # 2. Keyword declaration followed by an enhancements reference. pull/ is
+    #    accepted because the enhancements template's example links the
+    #    tracking issue that way and authors copy it.
     match = re.search(
-        r"(?:tracking\s+issue|vep\s+tracker|tracker|vep\s+issue)"
-        r"[\s:]+\S*github\.com/kubevirt/enhancements/issues/(\d+)",
+        r"(?:tracking\s+issue|vep\s+tracker|tracker|vep\s+issue)[\s:]+"
+        r"(?:\S*github\.com/kubevirt/enhancements/(?:issues|pull)/|(?:kubevirt/)?enhancements#)(\d+)",
         text,
         re.IGNORECASE,
     )
@@ -87,6 +103,12 @@ def extract_tracking_issue(title: str, body: str) -> int | None:
 
     # 5. Any enhancements issue URL (footnotes/deps possible - last resort).
     match = re.search(r"github\.com/kubevirt/enhancements/issues/(\d+)", text)
+    if match:
+        return int(match.group(1))
+
+    # 6. Any short-form reference. The lookbehind skips other orgs' repos
+    #    ("kubernetes/enhancements#N" is a KEP, not a VEP).
+    match = re.search(r"(?<![\w/])(?:kubevirt/)?enhancements#(\d+)", text)
     if match:
         return int(match.group(1))
 
