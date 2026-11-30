@@ -146,7 +146,7 @@ def _indexed_context(release_phase: str) -> dict:
     }
 
 
-def _run_analyze(vep: VEPInfo, release_phase: str) -> dict:
+def _run_analyze(vep: VEPInfo, release_phase: str, context: dict | None = None) -> dict:
     """Run analyze_combined_node with a stubbed LLM; return the batch context."""
     captured = {}
 
@@ -158,7 +158,7 @@ def _run_analyze(vep: VEPInfo, release_phase: str) -> dict:
         )
 
     with patch("nodes.analyze_combined.create_indexed_context",
-               return_value=_indexed_context(release_phase)), \
+               return_value=context or _indexed_context(release_phase)), \
          patch("nodes.analyze_combined.invoke_llm_check", side_effect=fake_invoke):
         analyze_combined_node({"veps": [vep], "last_check_times": {}})
     return captured
@@ -199,3 +199,70 @@ def test_non_design_phase_keeps_full_impl_prs():
     assert "implementation_prs" in vep_data
     assert vep_data["implementation_prs"][0]["labels"] == ["do-not-merge/hold"]
     assert "impl_pr_summary" not in vep_data
+
+
+def test_design_phase_summary_follows_release_branch():
+    # release-1.10 branched at the merge of #19294 and #19637 was backported
+    # before v1.10.0 GA, so both shipped in v1.10. #19478 has only a closed
+    # backport and is current work.
+    context = {
+        **_indexed_context("design"),
+        "current_release": "v1.11",
+        "previous_release": {
+            "version": "v1.10", "branch": "release-1.10", "ga": "2026-11-18",
+            "branch_point": "2026-10-29T02:50:44Z", "branch_point_pr": 19294,
+        },
+        "prs_index": [
+            {"number": 19690, "base_ref": "release-1.10", "state": "merged",
+             "merged_at": "2026-10-30T18:07:50Z", "title": "[release-1.10] PR 19637",
+             "body_preview": "This is an automated cherry-pick of #19637"},
+            {"number": 20024, "base_ref": "release-1.10", "state": "closed",
+             "merged_at": None, "title": "[release-1.10] PR 19478",
+             "body_preview": "This is an automated cherry-pick of #19478"},
+        ],
+    }
+    vep = _make_vep([
+        _make_pr(19294, state="merged", merged_at=datetime(2026, 10, 29, 2, 50, 45, tzinfo=UTC)),
+        _make_pr(19637, state="merged", merged_at=datetime(2026, 10, 30, 5, 58, 42, tzinfo=UTC)),
+        _make_pr(19478, state="merged", merged_at=datetime(2026, 10, 30, 21, 19, 47, tzinfo=UTC)),
+    ])
+
+    vep_data = _run_analyze(vep, "design", context)["batch_context"]["veps"][0]
+
+    assert [e["number"] for e in vep_data["impl_pr_summary"]] == [19478]
+    previous_work = " ".join(vep_data["previous_release_work"])
+    assert "kubevirt#19294" in previous_work
+    assert "kubevirt#19637" in previous_work
+    assert "kubevirt#19478" not in previous_work
+    assert "v1.10" in previous_work
+
+
+def test_previous_release_work_in_every_phase():
+    # From VEP Freeze on the model sees full implementation_prs and no
+    # branch point, so the previous-release facts must be there to apply
+    # the membership rule - not only during the design phase.
+    context = {
+        **_indexed_context("development"),
+        "current_release": "v1.11",
+        "previous_release": {
+            "version": "v1.10", "branch": "release-1.10", "ga": "2026-11-18",
+            "branch_point": "2026-10-29T02:50:44Z", "branch_point_pr": 19294,
+        },
+        "prs_index": [
+            {"number": 19690, "base_ref": "release-1.10", "state": "merged",
+             "merged_at": "2026-10-30T18:07:50Z", "title": "[release-1.10] PR 19637",
+             "body_preview": "This is an automated cherry-pick of #19637"},
+        ],
+    }
+    vep = _make_vep([
+        _make_pr(19294, state="merged", merged_at=datetime(2026, 10, 29, 2, 50, 45, tzinfo=UTC)),
+        _make_pr(19478, state="merged", merged_at=datetime(2026, 10, 30, 21, 19, 47, tzinfo=UTC)),
+    ])
+
+    vep_data = _run_analyze(vep, "development", context)["batch_context"]["veps"][0]
+
+    assert "implementation_prs" in vep_data
+    previous_work = " ".join(vep_data["previous_release_work"])
+    assert "kubevirt#19294" in previous_work
+    assert "kubevirt#19478" not in previous_work
+    assert "v1.10" in previous_work
