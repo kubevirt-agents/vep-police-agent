@@ -223,7 +223,7 @@ podman run --rm --pull=newer \
 | `--mock-analyzed-combined` | Skip LLM in analyze node |
 | `--mock-alert-summary` | Skip LLM in alert node |
 | `--use-state-cache` | Use cached state from previous run |
-| `--veps 491,vep-0465` | Debug subset: only these VEPs. Force-skips board/sheets/email/Slack writes, detect_changes and snapshots, and writes the state cache to `cache/state_cache_subset.json` |
+| `--veps 491,vep-0465` | Debug subset: only these VEPs. Force-skips board/sheets/email/Slack writes, detect_changes and snapshots (`output/board_fields.json` is still written), and writes the state cache to `cache/state_cache_subset.json` |
 
 **Cache control:**
 | Flag | Description |
@@ -325,6 +325,7 @@ Each agent cycle produces deterministic output files in `output/`:
 |------|-------------|
 | `vep_snapshot_YYYYMMDD_HHMM.yaml` | Timestamped VEP status (sorted, fixed field order). Last 10 kept. |
 | `realizations.txt` | Changes vs previous run + anomaly flags |
+| `board_fields.json` | Per VEP, the exact Agent Urgency / Agent Comment / Proposal PRs / Impl PRs text the board update writes, plus the board Status. Also written with `--skip-update-board` and `--veps`, so any run can be graded with `eval/grade.py` |
 
 **Diff-based review workflow:**
 
@@ -371,7 +372,8 @@ python3 scripts/replay_analyze.py --veps 491,465
 ```
 
 Prints a per-VEP table (number, urgency, comment) plus wall time per batch,
-and writes `{number: {urgency, comment, attention_level, ...}}` to `--out`.
+writes `{number: {urgency, comment, attention_level, ...}}` to `--out`, and
+the would-be board fields to `--board-fields` (default `output/board_fields.json`).
 Model/thinking/timeout come from the usual env vars (`HEAVY_MODEL`,
 `HEAVY_THINKING_LEVEL`, `LLM_TIMEOUT_HEAVY`).
 

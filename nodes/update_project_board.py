@@ -10,7 +10,7 @@ No LLM involved - pure data mapping and GraphQL.
 from datetime import UTC, datetime
 from typing import Any
 
-from nodes.alert_formatting import format_pr_links_urls
+from nodes.alert_formatting import board_field_values
 from services.graphql_client import (
     clear_project_item_fields,
     get_project_field_metadata,
@@ -136,15 +136,7 @@ def update_project_board_node(state: VEPState) -> Any:
             skipped += 1
             continue
 
-        # Build field updates
-        field_updates = {
-            "Agent Urgency": row.get("urgency", ""),
-            "Agent Comment": row.get("status_comment", ""),
-            "Proposal PRs": format_pr_links_urls(row.get("proposal_prs", [])),
-            "Impl PRs": format_pr_links_urls(row.get("impl_prs", [])),
-        }
-
-        count = update_project_item_fields(project_id, item_id, field_updates, fields_meta)
+        count = update_project_item_fields(project_id, item_id, board_field_values(row), fields_meta)
         if count > 0:
             updated += 1
         else:

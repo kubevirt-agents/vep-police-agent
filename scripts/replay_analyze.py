@@ -4,7 +4,8 @@ Loads a state cache (default: the subset cache written by --veps runs),
 strips each VEP's analysis so attention is recomputed from scratch, runs
 analyze_combined_node directly (no graph, no scheduler, no board/sheets/
 notification writes), and prints a per-VEP table plus wall time per batch.
-Results are also written to --out as JSON.
+Results are also written to --out as JSON, and the would-be board fields to
+--board-fields (the agent's output/board_fields.json format, for eval/grade.py).
 
 Model, thinking level, and timeout come from the usual configuration
 (HEAVY_MODEL, HEAVY_THINKING_LEVEL, LLM_TIMEOUT_HEAVY env vars; the
@@ -73,9 +74,14 @@ def main() -> int:
         "--out", type=Path, default=Path("output/replay_analyze.json"),
         help="JSON output path (default: output/replay_analyze.json)"
     )
+    parser.add_argument(
+        "--board-fields", type=Path, default=Path("output/board_fields.json"),
+        help="Board fields output path, gradeable with eval/grade.py (default: output/board_fields.json)"
+    )
     args = parser.parse_args()
 
     from nodes.analyze_combined import analyze_combined_node
+    from nodes.snapshot import write_board_fields
 
     cached = load_state_cache(args.state_cache)
     if not cached:
@@ -156,6 +162,7 @@ def main() -> int:
     with open(args.out, "w") as f:
         json.dump(out, f, indent=2, default=str)
     log(f"Replay results written to {args.out}", node="replay_analyze")
+    write_board_fields(table, updated_veps, args.board_fields)
     return 0
 
 

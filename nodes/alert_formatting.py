@@ -517,6 +517,16 @@ def format_pr_links_urls(prs: list[dict[str, Any]]) -> str:
     return ", ".join(pr["url"] for pr in prs)
 
 
+def board_field_values(row: dict[str, Any]) -> dict[str, str]:
+    """The four agent-owned project board field values for a summary table row."""
+    return {
+        "Agent Urgency": row.get("urgency", ""),
+        "Agent Comment": row.get("status_comment", ""),
+        "Proposal PRs": format_pr_links_urls(row.get("proposal_prs", [])),
+        "Impl PRs": format_pr_links_urls(row.get("impl_prs", [])),
+    }
+
+
 def build_markdown_table(table_rows: list[dict[str, Any]]) -> str:
     """Build markdown table from VEP summary data.
 

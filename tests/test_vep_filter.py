@@ -156,13 +156,14 @@ def test_subset_run_skips_detect_changes(monkeypatch):
     assert "detected_changes" not in result
 
 
-def test_subset_run_skips_snapshot_node(monkeypatch):
+def test_subset_run_skips_snapshot_node(tmp_path, monkeypatch):
     from nodes import snapshot
 
     def boom(state, cycle_duration=0):
         raise AssertionError("subset run must not write snapshots")
 
     monkeypatch.setattr(snapshot, "dump_snapshot", boom)
+    monkeypatch.setattr(snapshot, "OUTPUT_DIR", tmp_path)
 
     result = snapshot.snapshot_node({"vep_filter": ["491"]})
 
