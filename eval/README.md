@@ -74,9 +74,10 @@ edit fails CI.
 
 ## Rules
 
-- Labels change only in label-only PRs, one line of rationale per change in
-  the PR description. CI rejects a PR that touches `eval/labels` and
-  anything else.
+- Labels change only in label PRs, one line of rationale per change in the
+  PR description. CI rejects a PR that touches `eval/labels` and anything
+  other than the pinned numbers in `tests/test_grade.py`. The PR that first
+  adds `eval/labels` is exempt.
 - No eval VEP or PR number may appear anywhere the agent reads
   (docs/governance-model.md or Python string literals). CI enforces this
   (`tests/test_no_eval_leak.py`), allowing only the references already on

@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Run tests
+        run: python -m pytest -q tests
+      - name: Labels change only in label PRs
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Bootstrap: the PR that first adds eval/labels may carry the harness with it.
+          git cat-file -e "$BASE_SHA:eval/labels" 2>/dev/null || exit 0
+          changed=$(git diff --name-only "$BASE_SHA"...HEAD)
+          labels=$(printf '%s\n' "$changed" | grep '^eval/labels/' || true)
+          others=$(printf '%s\n' "$changed" | grep -v -e '^eval/labels/' -e '^tests/test_grade\.py$' || true)
+          if [ -n "$labels" ] && [ -n "$others" ]; then
+            echo "::error::eval/labels may only change in a label PR, which may also update the pinned numbers in the tests. Move other changes to their own PR"
+            exit 1
+          fi
