@@ -386,6 +386,22 @@ the would-be board fields to `--board-fields` (default `output/board_fields.json
 Model/thinking/timeout come from the usual env vars (`HEAVY_MODEL`,
 `HEAVY_THINKING_LEVEL`, `LLM_TIMEOUT_HEAVY`).
 
+## Evaluation
+
+`eval/` grades the agent's board fields against hand-audited labels, offline
+(no network, no LLM). Every run writes its would-be board fields to
+`output/board_fields.json`, so any run - normal, skip-flagged, or a frozen
+replay - can be graded:
+
+```bash
+python3 eval/grade.py output/board_fields.json
+```
+
+CI runs the tests on every PR, pins the dev-set baseline numbers, and
+enforces the eval rules: labels change only in label-only PRs, and no eval
+VEP or PR number may appear anywhere the agent reads. See `eval/README.md`
+for metrics, the frozen-replay workflow, and the label discipline.
+
 ## Troubleshooting
 
 | Issue | Solution |
