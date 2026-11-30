@@ -6,8 +6,9 @@ now asks the LLM for a lean AnalyzeAttentionResponse (tracking_issue_id +
 attention per VEP) and merges it onto the existing in-memory VEP objects.
 
 Covers: attention merged onto the correct original VEP by tracking_issue_id,
-a deterministic-prefill VEP preserved against LLM overwrite, and a VEP the
-LLM omitted getting fallback attention.
+a deterministic-prefill VEP preserved against LLM overwrite, a VEP the
+LLM omitted getting fallback attention, and the prompt no longer escalating
+on labels or board Status.
 """
 
 from datetime import UTC, datetime
@@ -147,3 +148,19 @@ def test_vep_missing_from_llm_response_gets_fallback_attention():
     updated = result["veps"][0]
     # development phase, no implementation PRs, mid-phase (fraction 0.5 < 0.6) -> watch
     assert updated.analysis["attention"]["attention_level"] == "watch"
+
+
+def test_prompt_does_not_escalate_on_labels_or_board_status():
+    vep = _make_vep(5, "vep-0005")
+
+    with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
+         patch("nodes.analyze_combined.invoke_llm_check", return_value=AnalyzeAttentionResponse()) as llm:
+        analyze_combined_node({"veps": [vep], "last_check_times": {}, "current_release": "v1.11"})
+
+    _node, _context, system_prompt, user_prompt, _model = llm.call_args.args
+    prompt = f"{system_prompt}\n{user_prompt}".lower()
+    for removed in ("cross-domain reasoning", "close deadline", "escalate priority",
+                    "missing sig labels", "not yet tracked"):
+        assert removed not in prompt
+    assert "owner to confirm v1.11 or drop it" in prompt
+    assert "<current release>" not in prompt
