@@ -56,6 +56,10 @@ class TestIndexEnhancementsPrsConversationEnrichment:
         monkeypatch.setattr(
             indexer, "get_mcp_tools_by_name", lambda *names: [_make_list_prs_tool([pr])]
         )
+        # The MCP listing is the fallback source - keep the test hermetic by
+        # making the GraphQL listing report failure.
+        monkeypatch.setattr(indexer, "fetch_repository_pull_requests",
+                            lambda owner, repo: {"nodes": [], "totalCount": None}, raising=False)
         monkeypatch.setattr(indexer, "API_DELAY", 0)
 
         conversation_payload = {
@@ -81,6 +85,8 @@ class TestIndexEnhancementsPrsConversationEnrichment:
         monkeypatch.setattr(
             indexer, "get_mcp_tools_by_name", lambda *names: [_make_list_prs_tool([pr])]
         )
+        monkeypatch.setattr(indexer, "fetch_repository_pull_requests",
+                            lambda owner, repo: {"nodes": [], "totalCount": None}, raising=False)
 
         def _fail_if_called(*args, **kwargs):
             raise AssertionError("fetch_pr_conversation should not be called when fetch_reviews=False")

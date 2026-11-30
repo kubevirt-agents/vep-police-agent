@@ -232,6 +232,94 @@ query($owner: String!, $repo: String!, $number: Int!) {
 }
 """
 
+# GraphQL query to list all issues in a repository with the fields the VEP
+# index needs. The MCP server's issue search is REST-search rate limited and
+# historically truncated, while this connection pages through every issue
+# and reports the repository's own totalCount.
+_ISSUES_LISTING_QUERY = """
+query($owner: String!, $repo: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    issues(first: 100, after: $cursor) {
+      totalCount
+      nodes {
+        number
+        title
+        state
+        body
+        url
+        createdAt
+        updatedAt
+        author { login }
+        assignees(first: 5) { nodes { login } }
+        labels(first: 20) { nodes { name } }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+# GraphQL query to list all pull requests in a repository. Unlike the MCP
+# tools, it returns labels, isDraft and the changed file paths that PR state
+# and cross-VEP attribution need, plus mergedAt for every PR.
+_PULL_REQUESTS_LISTING_QUERY = """
+query($owner: String!, $repo: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(first: 100, after: $cursor) {
+      totalCount
+      nodes {
+        number
+        title
+        state
+        body
+        url
+        isDraft
+        merged
+        mergedAt
+        createdAt
+        updatedAt
+        author { login }
+        labels(first: 20) { nodes { name } }
+        files(first: 20) { nodes { path } }
+        baseRefName
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+# GraphQL search for PRs. The MCP REST search results carry no
+# pull_request.merged_at (server 2.2.0), so every PR found that way was
+# marked unmerged. GraphQL returns full PullRequest objects, mergedAt
+# included. The search index serves at most 1000 results per query, so
+# callers must keep each query under that cap or treat the shortfall as an
+# incomplete fetch.
+_PULL_REQUEST_SEARCH_QUERY = """
+query($query: String!, $cursor: String) {
+  search(query: $query, type: ISSUE, first: 100, after: $cursor) {
+    issueCount
+    nodes {
+      ... on PullRequest {
+        number
+        title
+        state
+        body
+        url
+        isDraft
+        merged
+        mergedAt
+        createdAt
+        updatedAt
+        labels(first: 20) { nodes { name } }
+        baseRefName
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+
 # GraphQL mutation to update a single field value on a project item
 _UPDATE_FIELD_MUTATION = """
 mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {
@@ -412,6 +500,101 @@ def fetch_pr_conversation(owner: str, repo: str, number: int) -> dict[str, Any]:
 
     repository = (result.get("data") or {}).get("repository") or {}
     return repository.get("pullRequest") or {}
+
+
+def _fetch_connection(
+    query: str,
+    variables: dict[str, Any],
+    path: tuple[str, ...],
+    max_pages: int,
+) -> dict[str, Any]:
+    """Walk a paginated GraphQL connection, aggregating nodes across pages.
+
+    Returns {"nodes": [...], "totalCount": N}. totalCount is the connection's
+    own total (the search connection reports it as issueCount), so callers
+    can detect a short fetch. None means the query failed, letting callers
+    fall back to another source without exception handling.
+    """
+    nodes: list[dict[str, Any]] = []
+    total_count: int | None = None
+    cursor = variables.get("cursor")
+    for _page in range(max_pages):
+        try:
+            result = execute_graphql_query(query, {**variables, "cursor": cursor})
+        except Exception as e:
+            log(f"GraphQL query failed: {e}", node="graphql", level="ERROR")
+            return {"nodes": [], "totalCount": None}
+        if "errors" in result:
+            log(f"GraphQL errors: {result['errors']}", node="graphql", level="ERROR")
+            return {"nodes": [], "totalCount": None}
+
+        data: Any = result.get("data") or {}
+        for key in path:
+            data = (data.get(key) or {}) if isinstance(data, dict) else {}
+        if not data:
+            return {"nodes": [], "totalCount": None}
+
+        for total_key in ("totalCount", "issueCount"):
+            if isinstance(data, dict) and total_key in data:
+                total_count = data[total_key]
+        nodes.extend(node for node in data.get("nodes") or [] if node)
+
+        page_info = data.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            return {"nodes": nodes, "totalCount": total_count}
+        cursor = page_info.get("endCursor")
+        if not cursor:
+            break
+    return {"nodes": nodes, "totalCount": total_count}
+
+
+def fetch_repository_issues(owner: str, repo: str, max_pages: int = 30) -> dict[str, Any]:
+    """Fetch all issues in a repository with labels, author and assignees.
+
+    Returns {"nodes": [issue node, ...], "totalCount": int} where totalCount
+    is the repository's full issue count. On any query failure returns
+    {"nodes": [], "totalCount": None} so callers can fall back to another
+    source.
+    """
+    return _fetch_connection(
+        _ISSUES_LISTING_QUERY,
+        {"owner": owner, "repo": repo},
+        ("repository", "issues"),
+        max_pages,
+    )
+
+
+def fetch_repository_pull_requests(owner: str, repo: str, max_pages: int = 40) -> dict[str, Any]:
+    """Fetch all pull requests in a repository with labels, draft state,
+    merge state and changed file paths.
+
+    Returns {"nodes": [pull request node, ...], "totalCount": int} where
+    totalCount is the repository's full PR count. On any query failure
+    returns {"nodes": [], "totalCount": None} so callers can fall back to
+    another source.
+    """
+    return _fetch_connection(
+        _PULL_REQUESTS_LISTING_QUERY,
+        {"owner": owner, "repo": repo},
+        ("repository", "pullRequests"),
+        max_pages,
+    )
+
+
+def search_pull_requests(query: str, max_pages: int = 10) -> dict[str, Any]:
+    """Search PRs via GraphQL, returning {"nodes": [...], "totalCount": int}.
+
+    Unlike the MCP REST search, the nodes are full PullRequest objects with
+    mergedAt, so merge state is real. The search index serves at most 1000
+    results per query (10 pages of 100): a fetch that stops there while
+    totalCount reports more is incomplete, not exhaustive.
+    """
+    return _fetch_connection(
+        _PULL_REQUEST_SEARCH_QUERY,
+        {"query": query},
+        ("search",),
+        max_pages,
+    )
 
 
 def _extract_field_value(field_node: dict[str, Any]) -> tuple[str | None, Any]:

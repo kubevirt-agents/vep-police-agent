@@ -71,10 +71,14 @@ def _format_slack_message(alerts: list[dict[str, Any]], alert_summary_text: str,
             title = alert.get("title", "")
             severity = alert.get("severity", "low")
             severity_emoji = {"critical": ":red_circle:", "high": ":large_orange_circle:", "medium": ":large_yellow_circle:", "low": ":white_circle:"}.get(severity, ":white_circle:")
-            # Format: :emoji: <link|vep-0181> (Short Title): alert headline
-            vep_url = f"https://github.com/kubevirt/enhancements/issues/{vep_id}"
-            vep_link = f"<{vep_url}|{vep_name}>"
-            vep_display = f"{vep_link} ({vep_title})" if vep_title else vep_link
+            # Format: :emoji: <link|vep-0181> (Short Title): alert headline.
+            # General alerts (vep_id 0) have no tracker issue to link to.
+            if vep_id:
+                vep_url = f"https://github.com/kubevirt/enhancements/issues/{vep_id}"
+                vep_link = f"<{vep_url}|{vep_name}>"
+                vep_display = f"{vep_link} ({vep_title})" if vep_title else vep_link
+            else:
+                vep_display = vep_name
             alert_lines.append(f"  {severity_emoji} {vep_display}: {title}")
 
     alert_text = "\n".join(alert_lines)

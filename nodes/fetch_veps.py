@@ -257,6 +257,27 @@ def _create_vep_from_board_item(
     return vep_info
 
 
+def _index_incomplete_alerts(warnings: list[str]) -> list[dict[str, Any]]:
+    """Turn index-completeness signals into one general alert for the digest.
+
+    An incomplete index silently corrupts every downstream judgment, so a
+    short listing is surfaced like any other high-severity finding instead
+    of living only in the log.
+    """
+    if not warnings:
+        return []
+    return [{
+        "subject": "index_incomplete",
+        "severity": "high",
+        "vep_id": 0,
+        "vep_name": "general",
+        "vep_title": "",
+        "title": f"GitHub index incomplete ({len(warnings)} source(s))",
+        "message": ", ".join(warnings),
+        "metadata": {"warnings": list(warnings)},
+    }]
+
+
 def fetch_veps_node(state: VEPState) -> Any:
     """Discover VEPs from indexed context.
 
@@ -287,6 +308,13 @@ def fetch_veps_node(state: VEPState) -> Any:
     log("Creating indexed context for VEP discovery", node="fetch_veps")
     index_cache_minutes = state.get("index_cache_minutes", 60)
     indexed_context = create_indexed_context(cache_max_age_minutes=index_cache_minutes)
+
+    # A short listing (fewer items than the API's own total) must reach the
+    # alert digest, not only the log: the whole cycle's judgments rest on
+    # the index being complete.
+    index_alerts = _index_incomplete_alerts(indexed_context.get("index_completeness") or [])
+    if index_alerts:
+        log(f"Index incomplete: {index_alerts[0]['message']}", node="fetch_veps", level="WARNING")
 
     current_release = state.get("current_release") or indexed_context.get("current_release", DEFAULT_RELEASE)
 
@@ -534,14 +562,21 @@ def fetch_veps_node(state: VEPState) -> Any:
     # PR #18750), which double-lists it across VEPs. Reuse the same
     # reconciliation nodes/alert_formatting.py applies to the clean summary
     # table so the two call sites can't drift apart.
-    issue_bodies_by_id = {
-        vep_info.tracking_issue_id: (
-            (issues_by_number.get(vep_info.tracking_issue_id) or {}).get("body")
-            or (issues_by_number.get(vep_info.tracking_issue_id) or {}).get("body_preview")
+    # Tracker bodies come from the board query (the reliable transport, same
+    # content as the issue) with the issue index as fallback. Board keys may
+    # be int (in-memory) or str (after a JSON cache round-trip), so look up
+    # both, as the other board readers do.
+    issue_bodies_by_id = {}
+    for vep_info in discovered_veps:
+        board_vep = (board_veps.get(vep_info.tracking_issue_id)
+                     or board_veps.get(str(vep_info.tracking_issue_id)))
+        issue = issues_by_number.get(vep_info.tracking_issue_id)
+        issue_bodies_by_id[vep_info.tracking_issue_id] = (
+            (board_vep or {}).get("body")
+            or (issue or {}).get("body")
+            or (issue or {}).get("body_preview")
             or ""
         )
-        for vep_info in discovered_veps
-    }
     pr_self_refs = {
         pr_num: pr_data.get("vep_issue_number")
         for pr_num, pr_data in kubevirt_prs_by_number.items()
@@ -607,4 +642,5 @@ def fetch_veps_node(state: VEPState) -> Any:
         "last_check_times": last_check_times,
         "next_tasks": next_tasks,
         "sheets_need_update": True,
+        **({"alerts": index_alerts} if index_alerts else {}),
     }

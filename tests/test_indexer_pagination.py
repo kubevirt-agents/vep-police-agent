@@ -59,7 +59,7 @@ def _issue(number: int, state: str) -> dict[str, Any]:
 class _FakeGitHub:
     """GitHub MCP server stand-in: PAGE_SIZE items per page, every call recorded."""
 
-    def __init__(self, enhancements_prs=ENHANCEMENTS_PRS, kubevirt_search_hits=45, search_fails=False):
+    def __init__(self, enhancements_prs=ENHANCEMENTS_PRS, search_fails=False):
         self.calls: list[dict[str, Any]] = []
         self.prs = {
             "enhancements": [_pr(n) for n in range(enhancements_prs, 0, -1)],
@@ -69,7 +69,6 @@ class _FakeGitHub:
             _issue(n, "open" if n > CLOSED_ISSUES else "closed")
             for n in range(OPEN_ISSUES + CLOSED_ISSUES, 0, -1)
         ]
-        self.kubevirt_search_hits = [_pr(n) for n in range(kubevirt_search_hits, 0, -1)]
         self.search_fails = search_fails
 
     def tools(self) -> list[_FakeTool]:
@@ -93,13 +92,10 @@ class _FakeGitHub:
         if self.search_fails:
             return "failed to search issues: 403 API rate limit exceeded"
         query = kwargs["query"]
-        if "repo:kubevirt/kubevirt" in query:
-            hits = self.kubevirt_search_hits
-        else:
-            hits = [
-                i for i in self.issues
-                if f"is:{i['state']}" in query and ("VEP in:title" not in query or "VEP" in i["title"])
-            ]
+        hits = [
+            i for i in self.issues
+            if f"is:{i['state']}" in query and ("VEP in:title" not in query or "VEP" in i["title"])
+        ]
         return json.dumps({"total_count": len(hits), "incomplete_results": False, "items": self._page(hits, kwargs)})
 
     def list_issues(self, **kwargs):
@@ -121,6 +117,15 @@ def github(monkeypatch):
     def install(**overrides):
         fake = _FakeGitHub(**overrides)
         monkeypatch.setattr(indexer, "get_mcp_tools_by_name", lambda *names: fake.tools())
+        # These tests target the MCP fallback paths, so the GraphQL listings
+        # (the primary source) must report failure instead of hitting the
+        # network.
+        monkeypatch.setattr(indexer, "fetch_repository_issues",
+                            lambda owner, repo: {"nodes": [], "totalCount": None}, raising=False)
+        monkeypatch.setattr(indexer, "fetch_repository_pull_requests",
+                            lambda owner, repo: {"nodes": [], "totalCount": None}, raising=False)
+        monkeypatch.setattr(indexer, "search_pull_requests",
+                            lambda query: {"nodes": [], "totalCount": None}, raising=False)
         return fake
     return install
 
@@ -137,11 +142,7 @@ def _enhancements_issues():
     return indexer.index_enhancements_issues(days_back=None)
 
 
-def _kubevirt_pr_search():
-    return indexer._search_kubevirt_prs_referencing_veps()
-
-
-@pytest.mark.parametrize("index_fn", [_enhancements_prs, _kubevirt_prs, _enhancements_issues, _kubevirt_pr_search])
+@pytest.mark.parametrize("index_fn", [_enhancements_prs, _kubevirt_prs, _enhancements_issues])
 def test_listing_sets_page_size_with_perPage(github, index_fn):
     fake = github()
     index_fn()
@@ -170,7 +171,6 @@ def test_listing_returns_every_item_when_pages_are_shorter_than_requested(github
     ("overrides", "index_fn"),
     [
         pytest.param({"enhancements_prs": 5000}, _enhancements_prs, id="enhancements-prs"),
-        pytest.param({"kubevirt_search_hits": 1782}, _kubevirt_pr_search, id="kubevirt-pr-search"),
     ],
 )
 def test_listing_stopped_by_page_cap_logs_warning(github, monkeypatch, overrides, index_fn):

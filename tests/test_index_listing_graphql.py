@@ -9,12 +9,21 @@ so a short listing is recorded as INDEX_INCOMPLETE instead of silently
 shrinking the index.
 """
 
+import json
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import nodes.fetch_veps as fetch_veps_module
 from services import indexer
+
+
+@dataclass
+class _FakeTool:
+    name: str
+    func: Callable[..., Any]
 
 
 def _gql_issue(number, state="OPEN", title=None, body="", labels=(), assignees=(), author="author-login"):
@@ -172,7 +181,7 @@ class TestKubevirtPrSearch:
         assert queries, "no search queries generated"
         windows = []
         for query in queries:
-            m = re.search(r"created:>=(\S+) created:<(\S+)", query)
+            m = re.search(r"created:(\S+)\.\.(\S+)", query)
             assert m, f"query is not date-windowed: {query}"
             windows.append((m.group(1), m.group(2)))
 
@@ -182,7 +191,9 @@ class TestKubevirtPrSearch:
             family = windows[i::3]
             starts = [w[0] for w in family]
             ends = [w[1] for w in family]
-            # Newest window ends today, oldest starts at the floor, no gaps.
+            # Newest window ends today, oldest starts at the floor, and each
+            # window's start is the previous window's end (the range form is
+            # inclusive on both ends, so boundary days overlap by one).
             assert ends[0] == "2026-11-30"
             assert starts[-1] == indexer.SEARCH_WINDOW_FLOOR.isoformat()
             assert all(starts[k] == ends[k + 1] for k in range(len(starts) - 1))
@@ -210,6 +221,45 @@ class TestKubevirtPrSearch:
         assert "search failed" in signals[0]
 
 
+class TestGraphqlConnectionPagination:
+    def test_fetch_connection_follows_cursors_across_pages(self, monkeypatch):
+        from services import graphql_client
+
+        pages = [
+            {"data": {"repository": {"issues": {
+                "totalCount": 2, "nodes": [{"number": 1}],
+                "pageInfo": {"hasNextPage": True, "endCursor": "c1"}}}}},
+            {"data": {"repository": {"issues": {
+                "totalCount": 2, "nodes": [{"number": 2}],
+                "pageInfo": {"hasNextPage": False, "endCursor": "c2"}}}}},
+        ]
+        calls = []
+
+        def fake_execute(query, variables):
+            calls.append(variables)
+            return pages[len(calls) - 1]
+
+        monkeypatch.setattr(graphql_client, "execute_graphql_query", fake_execute)
+
+        result = graphql_client.fetch_repository_issues("kubevirt", "enhancements")
+
+        assert [n["number"] for n in result["nodes"]] == [1, 2]
+        assert result["totalCount"] == 2
+        assert calls[1]["cursor"] == "c1"
+
+    def test_fetch_connection_reports_query_failure_as_no_total(self, monkeypatch):
+        from services import graphql_client
+
+        monkeypatch.setattr(
+            graphql_client, "execute_graphql_query",
+            lambda query, variables: {"errors": [{"message": "bad token"}]},
+        )
+
+        result = graphql_client.fetch_repository_issues("kubevirt", "enhancements")
+
+        assert result == {"nodes": [], "totalCount": None}
+
+
 class TestIndexIncompleteAlert:
     def test_fetch_veps_emits_one_general_alert(self, monkeypatch):
         def _context() -> dict[str, Any]:
@@ -234,3 +284,77 @@ class TestIndexIncompleteAlert:
         assert alert["vep_name"] == "general"
         assert alert["severity"] == "high"
         assert "indexed 1 of 200" in alert["message"]
+
+    def test_no_alert_when_the_index_is_complete(self, monkeypatch):
+        def _context() -> dict[str, Any]:
+            return {
+                "current_release": "v1.10",
+                "board_veps": {},
+                "issues_index": [],
+                "vep_files_index": [],
+                "enhancements_prs": [],
+                "prs_index": [],
+                "vep_to_pr_mappings": {},
+                "index_completeness": [],
+            }
+
+        monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                            lambda cache_max_age_minutes=60: _context())
+
+        result = fetch_veps_module.fetch_veps_node({})
+
+        assert not result.get("alerts")
+
+
+class TestMcpFallbackWhenGraphqlFails:
+    """Guards: when GraphQL is unavailable the MCP listings still populate
+    the index, so an outage degrades instead of emptying it."""
+
+    def _install_mcp(self, monkeypatch, tools):
+        monkeypatch.setattr(indexer, "get_mcp_tools_by_name", lambda *names: tools)
+
+    def test_issues_fall_back_to_mcp_search(self, monkeypatch):
+        monkeypatch.setattr(indexer, "fetch_repository_issues",
+                            lambda owner, repo: {"nodes": [], "totalCount": None}, raising=False)
+        issue = {
+            "number": 7, "title": "VEP 7: thing", "state": "open", "body": "b",
+            "labels": [{"name": "sig/compute"}], "user": {"login": "u"},
+            "html_url": "https://github.com/kubevirt/enhancements/issues/7",
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z",
+        }
+
+        def search_issues(**kwargs):
+            if "is:closed" in kwargs["query"]:
+                return json.dumps({"total_count": 0, "incomplete_results": False, "items": []})
+            return json.dumps({"total_count": 1, "incomplete_results": False, "items": [issue]})
+
+        self._install_mcp(monkeypatch, [_FakeTool("search_issues", search_issues)])
+
+        issues = indexer.index_enhancements_issues(days_back=None)
+
+        assert [i["number"] for i in issues] == [7]
+        assert issues[0]["labels"] == ["sig/compute"]
+
+    def test_enh_prs_fall_back_to_mcp_listing(self, monkeypatch):
+        monkeypatch.setattr(indexer, "fetch_repository_pull_requests",
+                            lambda owner, repo: {"nodes": [], "totalCount": None}, raising=False)
+        pr = {
+            "number": 531, "title": "VEP 531: proposal", "state": "open", "body": "b",
+            "html_url": "https://github.com/kubevirt/enhancements/pull/531",
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z",
+            "merged": False, "merged_at": None, "review_comments": 0, "comments": 0,
+            "labels": [{"name": "lgtm"}], "draft": True,
+        }
+
+        def list_pull_requests(**kwargs):
+            if int(kwargs.get("page") or 1) > 1:
+                return []
+            return [pr]
+
+        self._install_mcp(monkeypatch, [_FakeTool("list_pull_requests", list_pull_requests)])
+
+        prs = indexer.index_enhancements_prs(days_back=None, fetch_reviews=False)
+
+        assert [p["number"] for p in prs] == [531]
+        assert prs[0]["labels"] == ["lgtm"]
+        assert prs[0]["is_draft"] is True

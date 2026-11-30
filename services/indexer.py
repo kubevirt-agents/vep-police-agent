@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import Any
 
 from services.attribution import extract_tracking_issue
-from services.graphql_client import fetch_merge_base_commit, fetch_pr_conversation
+from services.graphql_client import (
+    fetch_merge_base_commit,
+    fetch_pr_conversation,
+    fetch_repository_issues,
+    fetch_repository_pull_requests,
+    search_pull_requests,
+)
 from services.mcp_factory import get_mcp_tools_by_name
 from services.utils import log
 
@@ -33,6 +39,49 @@ INDEX_CACHE_REQUIRED_KEYS = (
 # lifecycle/rotten labels - counting its comments as human activity makes a
 # rotten PR look freshly active. kubevirt-prow is the CI bot.
 BOT_LOGINS = {"kubevirt-bot", "k8s-ci-robot", "kubevirt-prow", "kubevirt-commenter-bot"}
+
+# The kubevirt PR search runs each phrase over six-month creation windows.
+# GitHub's search index serves at most 1000 results per query and the two
+# broad phrases match ~1600-1900 PRs, so an unwindowed query silently
+# truncates (and warned about the cap every cycle). At the observed ~70
+# matching PRs per month a window holds ~430 results. The floor predates the
+# enhancements repository, whose issues older PRs cannot reference.
+SEARCH_WINDOW_DAYS = 183
+SEARCH_WINDOW_FLOOR = date(2024, 7, 1)
+
+
+def _record_incomplete(completeness: list[str] | None, message: str) -> None:
+    """Log an INDEX_INCOMPLETE warning and collect it for the cycle alert."""
+    log(f"INDEX_INCOMPLETE: {message}", node="indexer", level="WARNING")
+    if completeness is not None:
+        completeness.append(message)
+
+
+def _kubevirt_pr_search_queries(now: datetime | None = None) -> list[str]:
+    """Build the kubevirt PR search queries, windowed to stay under the cap.
+
+    Windows tile the range from today back to SEARCH_WINDOW_FLOOR, so
+    together they cover every PR that can reference an enhancements tracking
+    issue. The date range form is inclusive on both ends, so adjacent
+    windows share one boundary day - the caller dedups by PR number. (Two
+    separate created: qualifiers in one query do not intersect: GitHub's
+    search keeps only the last one.) A window that still exceeds the cap is
+    reported by the caller as an incomplete fetch rather than silently
+    truncated.
+    """
+    now = now or datetime.now(UTC)
+    phrases = ('"kubevirt/enhancements/issues"', '"Tracking issue:"', '"VEP Tracker:"')
+    queries = []
+    window_end = now.date()
+    while window_end > SEARCH_WINDOW_FLOOR:
+        window_start = max(window_end - timedelta(days=SEARCH_WINDOW_DAYS), SEARCH_WINDOW_FLOOR)
+        for phrase in phrases:
+            queries.append(
+                f"repo:kubevirt/kubevirt is:pr {phrase} "
+                f"created:{window_start.isoformat()}..{window_end.isoformat()}"
+            )
+        window_end = window_start
+    return queries
 
 
 def _is_bot_login(login: str | None) -> bool:
@@ -818,17 +867,119 @@ def _filter_by_date(items: list[dict[str, Any]], days: int = 365) -> list[dict[s
     return filtered
 
 
-def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any]]:
+def _is_vep_related(title: str, body: str, labels: list[str]) -> bool:
+    """Classify an enhancements-repo issue as VEP-related (be inclusive).
+
+    Everything is VEP-related by default. Only obvious bug/typo/CI issues
+    drop out, and even they stay when a VEP indicator is present (a VEP or
+    enhancement label, a VEP number in the title or body, or a SIG/release
+    label).
+    """
+    body_preview = (body[:500] or "").lower()
+    title_lower = (title or "").lower()
+
+    is_vep_related = True
+    exclude_patterns = [
+        "bug", "bugfix", "typo", "documentation fix", "spelling",
+        "ci", "test", "chore", "maintenance", "infrastructure",
+        "dependabot", "renovate",
+    ]
+    if any(pattern in title_lower or pattern in body_preview for pattern in exclude_patterns):
+        has_vep_label = any("vep" in str(l).lower() or "enhancement" in str(l).lower() for l in labels)
+        has_vep_number = re.search(r'vep-?\s*\d+|VEP\s*#?\s*\d+', title + " " + body_preview, re.IGNORECASE)
+        if not (has_vep_label or has_vep_number):
+            is_vep_related = False
+
+    vep_label_patterns = ["kind/vep", "vep", "area/enhancement", "enhancement", "sig/", "kind/enhancement", "area/feature"]
+    if any(pattern.lower() in str(label).lower() for label in labels for pattern in vep_label_patterns):
+        is_vep_related = True
+
+    vep_patterns = [
+        r'vep-?\s*\d+',  # vep-123, vep 123, VEP-123
+        r'VEP\s*#?\s*\d+',  # VEP #123, VEP 123
+        r'enhancement\s*#?\s*\d+',  # Enhancement #123
+    ]
+    for pattern in vep_patterns:
+        if re.search(pattern, title, re.IGNORECASE) or re.search(pattern, body[:1000], re.IGNORECASE):
+            is_vep_related = True
+            break
+
+    if any("sig/" in str(l).lower() for l in labels):
+        is_vep_related = True
+
+    if any("release/" in str(l).lower() or "target/" in str(l).lower() or "milestone" in str(l).lower() for l in labels):
+        is_vep_related = True
+
+    return is_vep_related
+
+
+def _issue_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
+    """Map a GraphQL issue node to the issue-summary shape the index uses.
+
+    Emits the same keys the MCP listing produces (state lowered, createdAt
+    renamed) so downstream consumers of issues_index are untouched.
+    """
+    if not isinstance(node, dict) or not node.get("number"):
+        return None
+    labels = [
+        l.get("name") for l in (node.get("labels") or {}).get("nodes") or []
+        if isinstance(l, dict) and l.get("name")
+    ]
+    assignees = (node.get("assignees") or {}).get("nodes") or []
+    body = node.get("body") or ""
+    return {
+        "number": node.get("number"),
+        "title": node.get("title"),
+        "labels": labels,
+        "state": (node.get("state") or "").lower(),
+        "url": node.get("url"),
+        "created_at": node.get("createdAt"),
+        "updated_at": node.get("updatedAt"),
+        "is_vep_related": _is_vep_related(node.get("title") or "", body, labels),
+        "body": body,
+        "body_preview": body[:500] if body else "",
+        "assignee": assignees[0].get("login") if assignees and isinstance(assignees[0], dict) else None,
+        "author": (node.get("author") or {}).get("login"),
+    }
+
+
+def index_enhancements_issues(days_back: int | None = 365, completeness: list[str] | None = None) -> list[dict[str, Any]]:
     """Index issues in kubevirt/enhancements repository.
-    
+
+    The GraphQL listing is the primary source: it pages through every issue
+    with labels, author and assignees and reports the repository's own
+    totalCount, so a short fetch is recorded instead of silently shrinking
+    the index. The MCP search/list path remains as a fallback when GraphQL
+    is unavailable, so an outage degrades instead of emptying the index.
+
     Args:
         days_back: Only include issues from last N days (None = all issues)
-    
+        completeness: Optional list collecting INDEX_INCOMPLETE signals
+
     Returns:
         List of issue summaries (number, title, labels, state) for context
     """
     log(f"Indexing issues from kubevirt/enhancements (days_back={days_back})", node="indexer")
-    
+
+    graphql = fetch_repository_issues("kubevirt", "enhancements")
+    if graphql.get("totalCount") is not None:
+        issues = [s for s in (_issue_summary_from_graphql(n) for n in graphql["nodes"]) if s]
+        total = graphql["totalCount"]
+        if len(issues) < total:
+            _record_incomplete(
+                completeness,
+                f"kubevirt/enhancements issues: indexed {len(issues)} of {total}",
+            )
+        if days_back is not None:
+            original_count = len(issues)
+            issues = _filter_by_date(issues, days_back)
+            log(f"Filtered issues: {original_count} -> {len(issues)} (last {days_back} days)", node="indexer")
+        vep_related_count = sum(1 for issue in issues if issue.get("is_vep_related", False))
+        log(f"Indexed {len(issues)} issues via GraphQL listing ({vep_related_count} VEP-related)", node="indexer")
+        return issues
+
+    log("GraphQL issue listing unavailable, falling back to MCP tools", node="indexer", level="WARNING")
+
     try:
         tools = get_mcp_tools_by_name("github")
         log(f"Available GitHub tools: {[t.name for t in tools]}", node="indexer", level="DEBUG")
@@ -1067,55 +1218,8 @@ def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any
                                 labels = [l.get("name") if isinstance(l, dict) else l for l in issue.get("labels", [])]
                                 title = issue.get("title", "")
                                 body = issue.get("body", "") or ""
-                                
-                                # In kubevirt/enhancements repo, assume ALL issues are VEP-related by default
-                                # Only exclude obvious non-VEP issues (bugs, typos, CI, etc.)
-                                is_vep_related = True  # Default to True - be inclusive
-                                
-                                # Exclude obvious non-VEP issues
-                                exclude_patterns = [
-                                    "bug", "bugfix", "typo", "documentation fix", "spelling",
-                                    "ci", "test", "chore", "maintenance", "infrastructure",
-                                    "dependabot", "renovate"
-                                ]
-                                title_lower = title.lower()
-                                body_preview = (body[:500] or "").lower()
-                                
-                                # If it's clearly a bug/typo/CI issue, exclude it
-                                if any(pattern in title_lower or pattern in body_preview for pattern in exclude_patterns):
-                                    # But still include if it has VEP-related labels or mentions VEP numbers
-                                    has_vep_label = any("vep" in str(l).lower() or "enhancement" in str(l).lower() for l in labels)
-                                    has_vep_number = re.search(r'vep-?\s*\d+|VEP\s*#?\s*\d+', title + " " + body_preview, re.IGNORECASE)
-                                    if not (has_vep_label or has_vep_number):
-                                        is_vep_related = False
-                                
-                                # Positive indicators (strengthen confidence, but don't require them)
-                                # Check labels - expanded patterns for VEP detection
-                                vep_label_patterns = ["kind/vep", "vep", "area/enhancement", "enhancement", "sig/", "kind/enhancement", "area/feature"]
-                                if any(pattern.lower() in str(label).lower() for label in labels for pattern in vep_label_patterns):
-                                    is_vep_related = True  # Definitely VEP-related
-                                
-                                # Check title/body for VEP references
-                                vep_patterns = [
-                                    r'vep-?\s*\d+',  # vep-123, vep 123, VEP-123
-                                    r'VEP\s*#?\s*\d+',  # VEP #123, VEP 123
-                                    r'enhancement\s*#?\s*\d+',  # Enhancement #123
-                                ]
-                                for pattern in vep_patterns:
-                                    if re.search(pattern, title, re.IGNORECASE) or re.search(pattern, body[:1000], re.IGNORECASE):
-                                        is_vep_related = True
-                                        break
-                                
-                                # SIG labels - issues with SIG labels in enhancements repo are likely VEPs
-                                sig_labels = [l for l in labels if "sig/" in str(l).lower()]
-                                if sig_labels:
-                                    is_vep_related = True
-                                
-                                # Release/milestone labels - VEPs often have these
-                                release_labels = [l for l in labels if "release/" in str(l).lower() or "target/" in str(l).lower() or "milestone" in str(l).lower()]
-                                if release_labels:
-                                    is_vep_related = True
-                                
+                                is_vep_related = _is_vep_related(title, body, labels)
+
                                 # Extract assignee and author information
                                 assignee = None
                                 if issue.get("assignee"):
@@ -1123,7 +1227,7 @@ def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any
                                         assignee = issue.get("assignee", {}).get("login")
                                     else:
                                         assignee = issue.get("assignee")
-                                
+
                                 # Extract author/creator (user who opened the issue)
                                 author = None
                                 if issue.get("user"):
@@ -1131,7 +1235,7 @@ def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any
                                         author = issue.get("user", {}).get("login")
                                     else:
                                         author = issue.get("user")
-                                
+
                                 issues.append({
                                     "number": issue.get("number"),
                                     "title": issue.get("title"),
@@ -1171,55 +1275,8 @@ def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any
                         labels = [l.get("name") if isinstance(l, dict) else l for l in issue.get("labels", [])]
                         title = issue.get("title", "")
                         body = issue.get("body", "") or ""
-                        
-                        # Check if this is a VEP-related issue
-                        # In kubevirt/enhancements repo, most issues are VEP-related by default
-                        # Be more inclusive - only exclude obvious non-VEP issues
-                        is_vep_related = True  # Default to True for enhancements repo
-                        
-                        # Exclude obvious non-VEP issues
-                        exclude_patterns = [
-                            "bug", "bugfix", "typo", "documentation fix", "spelling",
-                            "ci", "test", "chore", "maintenance", "infrastructure"
-                        ]
-                        title_lower = title.lower()
-                        body_preview = (body[:500] or "").lower()
-                        
-                        # If it's clearly a bug/typo/CI issue, exclude it
-                        if any(pattern in title_lower or pattern in body_preview for pattern in exclude_patterns):
-                            # But still include if it has VEP-related labels or mentions VEP numbers
-                            has_vep_label = any("vep" in str(l).lower() or "enhancement" in str(l).lower() for l in labels)
-                            has_vep_number = re.search(r'vep-?\s*\d+|VEP\s*#?\s*\d+', title + " " + body_preview, re.IGNORECASE)
-                            if not (has_vep_label or has_vep_number):
-                                is_vep_related = False
-                        
-                        # Additional positive indicators (strengthen confidence)
-                        # Check labels - expanded patterns for VEP detection
-                        vep_label_patterns = ["kind/vep", "vep", "area/enhancement", "enhancement", "sig/", "kind/enhancement", "area/feature"]
-                        if any(pattern.lower() in str(label).lower() for label in labels for pattern in vep_label_patterns):
-                            is_vep_related = True  # Definitely VEP-related
-                        
-                        # Check title/body for VEP references (vep-123, VEP-123, vep123, etc.)
-                        vep_patterns = [
-                            r'vep-?\s*\d+',  # vep-123, vep 123, VEP-123
-                            r'VEP\s*#?\s*\d+',  # VEP #123, VEP 123
-                            r'enhancement\s*#?\s*\d+',  # Enhancement #123
-                        ]
-                        for pattern in vep_patterns:
-                            if re.search(pattern, title, re.IGNORECASE) or re.search(pattern, body[:1000], re.IGNORECASE):
-                                is_vep_related = True
-                                break
-                        
-                        # Check for SIG labels - issues with SIG labels in enhancements repo are likely VEPs
-                        sig_labels = [l for l in labels if "sig/" in str(l).lower()]
-                        if sig_labels:
-                            is_vep_related = True
-                        
-                        # Check for release/milestone labels - VEPs often have these
-                        release_labels = [l for l in labels if "release/" in str(l).lower() or "target/" in str(l).lower() or "milestone" in str(l).lower()]
-                        if release_labels:
-                            is_vep_related = True
-                        
+                        is_vep_related = _is_vep_related(title, body, labels)
+
                         # Extract assignee and author information
                         assignee = None
                         if issue.get("assignee"):
@@ -1227,7 +1284,7 @@ def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any
                                 assignee = issue.get("assignee", {}).get("login")
                             else:
                                 assignee = issue.get("assignee")
-                        
+
                         # Extract author/creator (user who opened the issue)
                         author = None
                         if issue.get("user"):
@@ -1235,7 +1292,7 @@ def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any
                                 author = issue.get("user", {}).get("login")
                             else:
                                 author = issue.get("user")
-                        
+
                         # Include all issues for now, but mark VEP-related ones
                         issues.append({
                             "number": issue.get("number"),
@@ -1289,22 +1346,89 @@ def _extract_vep_issue_number(title: str, body: str) -> int | None:
     return extract_tracking_issue(title, body)
 
 
-def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = True) -> list[dict[str, Any]]:
+def _enh_pr_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
+    """Map a GraphQL pull request node to the proposal-PR summary shape.
+
+    The GraphQL listing is the only source of the fields the analysis needs
+    that the MCP listing lacks: labels, draft state and the changed file
+    paths (used for doc-path attribution).
+    """
+    if not isinstance(node, dict) or not node.get("number"):
+        return None
+    body = node.get("body") or ""
+    title = node.get("title") or ""
+    merged = bool(node.get("merged")) or node.get("mergedAt") is not None
+    labels = [
+        l.get("name") for l in (node.get("labels") or {}).get("nodes") or []
+        if isinstance(l, dict) and l.get("name")
+    ]
+    file_paths = [
+        f.get("path") for f in (node.get("files") or {}).get("nodes") or []
+        if isinstance(f, dict) and f.get("path")
+    ]
+    return {
+        "number": node.get("number"),
+        "title": title,
+        "state": "merged" if merged else (node.get("state") or "").lower(),
+        "merged": merged,
+        "merged_at": node.get("mergedAt"),
+        "body": body,
+        "url": node.get("url"),
+        "html_url": node.get("url"),
+        "created_at": node.get("createdAt"),
+        "updated_at": node.get("updatedAt"),
+        "vep_issue_number": _extract_vep_issue_number(title, body),
+        "review_count": None,  # Populated by conversation enrichment for candidates
+        "labels": labels,
+        "is_draft": bool(node.get("isDraft")),
+        "file_paths": file_paths,
+    }
+
+
+def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = True,
+                           completeness: list[str] | None = None) -> list[dict[str, Any]]:
     """Index PRs in kubevirt/enhancements repository.
 
     Indexes proposal PRs that create or modify VEP documents.
     Extracts VEP issue references from PR bodies to link PRs to tracking issues.
+
+    The GraphQL listing is the primary source (labels, draft state and file
+    paths included, totalCount reported so a short fetch is recorded). The
+    MCP listing remains as a fallback when GraphQL is unavailable.
 
     Args:
         days_back: Only include PRs from last N days (None = all PRs)
         fetch_reviews: If True, ground reviewer sentiment for open + VEP-linked
             proposal PRs — the primary attention target during the design
             phase — via GraphQL (see _enrich_prs_with_conversation_signals).
+        completeness: Optional list collecting INDEX_INCOMPLETE signals
 
     Returns:
         List of PR summaries with VEP issue references
     """
     log(f"Indexing PRs from kubevirt/enhancements (days_back={days_back}, fetch_reviews={fetch_reviews})", node="indexer")
+
+    graphql = fetch_repository_pull_requests("kubevirt", "enhancements")
+    if graphql.get("totalCount") is not None:
+        prs = [p for p in (_enh_pr_summary_from_graphql(n) for n in graphql["nodes"]) if p]
+        total = graphql["totalCount"]
+        if len(prs) < total:
+            _record_incomplete(
+                completeness,
+                f"kubevirt/enhancements PRs: indexed {len(prs)} of {total}",
+            )
+        if days_back is not None:
+            original_count = len(prs)
+            prs = _filter_by_date(prs, days_back)
+            log(f"Filtered enhancements PRs: {original_count} -> {len(prs)} (last {days_back} days)", node="indexer")
+        if fetch_reviews:
+            _enrich_prs_with_conversation_signals(prs, owner="kubevirt", repo="enhancements")
+        vep_linked = [p for p in prs if p.get("vep_issue_number")]
+        log(f"Indexed {len(prs)} PRs from kubevirt/enhancements via GraphQL listing "
+            f"({len(vep_linked)} linked to VEP issues)", node="indexer")
+        return prs
+
+    log("GraphQL PR listing unavailable, falling back to MCP tools", node="indexer", level="WARNING")
 
     try:
         tools = get_mcp_tools_by_name("github")
@@ -1443,6 +1567,9 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                         "updated_at": updated_at,
                         "vep_issue_number": vep_issue_num,
                         "review_count": review_count,
+                        # The REST listing carries labels and draft state too
+                        "labels": [l.get("name") if isinstance(l, dict) else l for l in pr.get("labels", [])],
+                        "is_draft": bool(pr.get("draft")),
                     })
 
                 # Filter by date if requested
@@ -1476,131 +1603,87 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
         return []
 
 
-def _search_kubevirt_prs_referencing_veps() -> list[dict[str, Any]]:
+def _search_kubevirt_prs_referencing_veps(completeness: list[str] | None = None) -> list[dict[str, Any]]:
     """Search kubevirt/kubevirt PRs that reference enhancements tracking issues.
 
-    Uses GitHub search API which indexes PR bodies, making it reliable
-    for finding VEP references even when list_pull_requests doesn't
-    return full bodies.
+    Runs via GraphQL: the search index covers PR bodies, and GraphQL returns
+    full PullRequest objects, so merge state is real. The MCP REST search
+    results carried no pull_request.merged_at (server 2.2.0), which marked
+    every PR found this way as unmerged. Each phrase query is run over
+    six-month creation windows (see _kubevirt_pr_search_queries) so no query
+    chronically exceeds the search index's 1000-result cap.
+
+    Args:
+        completeness: Optional list collecting INDEX_INCOMPLETE signals
 
     Returns:
         List of PR dicts with vep_issue_number set
     """
     log("Searching kubevirt PRs referencing VEP tracking issues", node="indexer")
 
-    try:
-        tools = get_mcp_tools_by_name("github")
-        search_tool = None
-        for tool in tools:
-            if "search_issues" in tool.name.lower():
-                search_tool = tool
-                break
+    all_prs = []
+    seen_numbers = set()
 
-        if not search_tool:
-            log("search_issues tool not found, skipping VEP PR search", node="indexer", level="WARNING")
-            return []
+    for search_query in _kubevirt_pr_search_queries():
+        result = search_pull_requests(search_query)
+        total = result.get("totalCount")
+        if total is None:
+            _record_incomplete(
+                completeness,
+                f"kubevirt PR search failed for query {search_query!r}",
+            )
+            continue
 
-        all_prs = []
+        for item in result["nodes"]:
+            if not isinstance(item, dict):
+                continue
+            pr_num = item.get("number")
+            if not pr_num or pr_num in seen_numbers:
+                continue
 
-        # Search for PRs that reference enhancements issues
-        search_queries = [
-            'repo:kubevirt/kubevirt is:pr "kubevirt/enhancements/issues"',
-            'repo:kubevirt/kubevirt is:pr "Tracking issue:"',
-            'repo:kubevirt/kubevirt is:pr "VEP Tracker:"',
-        ]
+            body = item.get("body") or ""
+            title = item.get("title") or ""
+            vep_issue_num = _extract_vep_issue_number(title, body)
 
-        seen_numbers = set()
+            if vep_issue_num:
+                seen_numbers.add(pr_num)
+                merged = bool(item.get("merged")) or item.get("mergedAt") is not None
+                all_prs.append({
+                    "number": pr_num,
+                    "title": title,
+                    "state": "merged" if merged else (item.get("state") or "").lower(),
+                    "merged": merged,
+                    "merged_at": item.get("mergedAt"),
+                    "url": item.get("url", ""),
+                    "html_url": item.get("url", ""),
+                    "created_at": item.get("createdAt"),
+                    "updated_at": item.get("updatedAt"),
+                    "body_preview": body[:500] if body else "",
+                    "vep_issue_number": vep_issue_num,
+                    "labels": [
+                        l.get("name") for l in (item.get("labels") or {}).get("nodes") or []
+                        if isinstance(l, dict) and l.get("name")
+                    ],
+                    "is_draft": bool(item.get("isDraft")),
+                    "base_ref": item.get("baseRefName"),  # So backport filtering sees search-only PRs
+                })
 
-        for search_query in search_queries:
-            page = 1
-            max_pages = 10  # The search API serves at most 1000 results (10 pages of 100)
-            total_count = None
-            fetched = 0
+        if len(result["nodes"]) < total:
+            _record_incomplete(
+                completeness,
+                f"kubevirt PR search fetched {len(result['nodes'])} of {total} results "
+                f"for query {search_query!r} (search index cap)",
+            )
 
-            while page <= max_pages:
-                try:
-                    result = _call_with_retry(
-                        search_tool.func,
-                        query=search_query,
-                        perPage=100,
-                        page=page,
-                    )
-                except TypeError:
-                    try:
-                        result = _call_with_retry(search_tool.func, query=search_query)
-                    except (RuntimeError, ValueError, TypeError):
-                        break
-                    if page > 1:
-                        break
+    log(f"Found {len(all_prs)} kubevirt PRs referencing VEP issues via search", node="indexer")
+    for pr in sorted(all_prs, key=lambda x: x["number"], reverse=True)[:30]:
+        log(f"  Search: kubevirt PR #{pr['number']} -> VEP issue #{pr['vep_issue_number']} (merged={pr['merged']})", node="indexer", level="DEBUG")
 
-                # Parse result
-                items = []
-                if isinstance(result, str):
-                    try:
-                        result = json.loads(result)
-                    except json.JSONDecodeError:
-                        break
-
-                if isinstance(result, dict):
-                    items = result.get("items", [])
-                    total_count = result.get("total_count", total_count)
-                elif isinstance(result, list):
-                    items = result
-
-                if not items:
-                    break
-                fetched += len(items)
-
-                for item in items:
-                    if not isinstance(item, dict):
-                        continue
-                    pr_num = item.get("number")
-                    if not pr_num or pr_num in seen_numbers:
-                        continue
-                    seen_numbers.add(pr_num)
-
-                    body = item.get("body") or ""
-                    title = item.get("title") or ""
-                    vep_issue_num = _extract_vep_issue_number(title, body)
-
-                    if vep_issue_num:
-                        pr_info = item.get("pull_request", {})
-                        is_merged = "pull_request" in item and pr_info.get("merged_at") is not None
-                        all_prs.append({
-                            "number": pr_num,
-                            "title": title,
-                            "state": "merged" if is_merged else item.get("state", ""),
-                            "merged": is_merged,
-                            "merged_at": pr_info.get("merged_at"),
-                            "url": item.get("html_url") or item.get("url", ""),
-                            "html_url": item.get("html_url", ""),
-                            "created_at": item.get("created_at"),
-                            "updated_at": item.get("updated_at"),
-                            "body_preview": body[:500] if body else "",
-                            "vep_issue_number": vep_issue_num,
-                        })
-
-                if total_count is not None and fetched >= total_count:
-                    break
-                page += 1
-
-            if page > max_pages:
-                log(f"VEP PR search {search_query!r} stopped at the {max_pages}-page cap "
-                    f"({fetched} of {total_count} results), the PR index may be incomplete",
-                    node="indexer", level="WARNING")
-
-        log(f"Found {len(all_prs)} kubevirt PRs referencing VEP issues via search", node="indexer")
-        for pr in sorted(all_prs, key=lambda x: x["number"], reverse=True)[:30]:
-            log(f"  Search: kubevirt PR #{pr['number']} -> VEP issue #{pr['vep_issue_number']} (merged={pr['merged']})", node="indexer", level="DEBUG")
-
-        return all_prs
-
-    except Exception as e:
-        log(f"Error searching kubevirt PRs: {e}", node="indexer", level="WARNING")
-        return []
+    return all_prs
 
 
-def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True) -> list[dict[str, Any]]:
+def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
+                       completeness: list[str] | None = None) -> list[dict[str, Any]]:
     """Index PRs in kubevirt/kubevirt repository.
 
     Args:
@@ -1608,6 +1691,7 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True) 
         fetch_reviews: If True, ground reviewer sentiment for open + VEP-linked
             candidate PRs by fetching real review/comment/dismissal data via
             GraphQL and deriving structured signals (default: True)
+        completeness: Optional list collecting INDEX_INCOMPLETE signals
 
     Returns:
         List of PR summaries (number, title, state, labels, review_count,
@@ -1646,6 +1730,7 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True) 
 
         if not list_prs_tool:
             log(f"Could not find PR listing tool. Available tools: {[t.name for t in tools]}", node="indexer", level="WARNING")
+            _record_incomplete(completeness, "kubevirt/kubevirt PR listing tool not found")
             return []
 
         try:
@@ -1703,6 +1788,13 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True) 
                     break
 
             log(f"Fetched {len(all_pr_items)} total PRs from kubevirt/kubevirt across {page - 1} page(s)", node="indexer")
+            if not all_pr_items:
+                # The repo holds tens of thousands of PRs, so an empty listing
+                # is always a fetch failure, not a small repository.
+                _record_incomplete(
+                    completeness,
+                    "kubevirt/kubevirt PR listing returned no PRs",
+                )
             prs_result = all_pr_items
 
             # prs_result is now a list from pagination above
@@ -1738,6 +1830,7 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True) 
                             "vep_issue_number": vep_issue_num,  # Extracted VEP issue number
                             "review_count": None,  # Will be populated below if fetch_reviews=True
                             "base_ref": base_ref,  # Target branch (e.g. "main", "release-1.8")
+                            "is_draft": bool(pr.get("draft")),  # REST listing field
                         }
                         prs.append(pr_data)
 
@@ -3025,6 +3118,7 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
         - board_veps: VEPs from GitHub Project V2 board with all fields
         - vep_to_pr_mappings: Pre-computed VEP number to implementation PR mappings
         - approved_vep_prs: PRs with 'approved-vep' label
+        - index_completeness: INDEX_INCOMPLETE signals, empty when every listing is complete
     """
     # Try to load from cache first
     cached_context = _load_cached_index(CACHE_FILE, cache_max_age_minutes)
@@ -3062,12 +3156,17 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
             except (ValueError, AttributeError):
                 pass
 
-    prs_index = index_kubevirt_prs(days_back=pr_days_back)
+    # Collected by the fetchers below: a short listing (fewer items than the
+    # API's own total) must surface as an INDEX_INCOMPLETE warning and one
+    # general alert, not silently shrink the index the analysis trusts.
+    index_completeness: list[str] = []
+
+    prs_index = index_kubevirt_prs(days_back=pr_days_back, completeness=index_completeness)
 
     # Also search for kubevirt PRs referencing VEP issues via GitHub search API
     # list_pull_requests may not return full PR bodies, so search is more reliable
     # for finding PRs that reference enhancements tracking issues
-    search_prs = _search_kubevirt_prs_referencing_veps()
+    search_prs = _search_kubevirt_prs_referencing_veps(completeness=index_completeness)
     if search_prs:
         existing_pr_nums = {pr.get("number") for pr in prs_index if isinstance(pr, dict)}
         new_count = 0
@@ -3095,17 +3194,18 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
 
     # Get ALL enhancements PRs (proposal PRs can be very old - VEPs exist for years)
     # Don't filter by date for proposal PRs
-    enhancements_prs = index_enhancements_prs(days_back=None)
+    enhancements_prs = index_enhancements_prs(days_back=None, completeness=index_completeness)
 
     # Fetch project board items and VEP-to-PR mappings (needed for compute_veps_missing_prs)
     project_board_items = index_project_board_items(version=release_version)
     vep_to_pr_mappings = index_vep_pr_mappings(prs_index=prs_index)
+    issues_index = index_enhancements_issues(days_back=days_back, completeness=index_completeness)
 
     indexed_context = {
         "release_info": release_info,
         "current_release": release_version,
         "enhancements_readme": index_enhancements_readme(),
-        "issues_index": index_enhancements_issues(days_back=days_back),
+        "issues_index": issues_index,
         "prs_index": prs_index,
         "enhancements_prs": enhancements_prs,
         "vep_files_index": index_vep_files(),
@@ -3117,6 +3217,8 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
         "approved_vep_prs": index_approved_vep_prs(prs_index=prs_index),
         # VEPs that are tracked but have no implementation PRs
         "veps_missing_prs": compute_veps_missing_prs(project_board_items, vep_to_pr_mappings),
+        # INDEX_INCOMPLETE signals from the fetchers (empty when complete)
+        "index_completeness": index_completeness,
         "indexed_at": datetime.now(UTC).isoformat(),
         "days_back": days_back,
     }

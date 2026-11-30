@@ -115,8 +115,8 @@ def test_reconciliation_tracker_body_comes_from_the_board_query(monkeypatch, boa
             "current_release": "v1.10",
             # Both board bodies enumerate the PR.
             "board_veps": {
-                board_key(25): _board_item("VEP 25: Foo", [18750], body=f"Impl PRs: https://github.com/kubevirt/kubevirt/pull/18750"),
-                board_key(416): _board_item("VEP 25.2: Bar", [18750], body=f"Impl PRs: https://github.com/kubevirt/kubevirt/pull/18750"),
+                board_key(25): _board_item("VEP 25: Foo", [18750], body="Impl PRs: https://github.com/kubevirt/kubevirt/pull/18750"),
+                board_key(416): _board_item("VEP 25.2: Bar", [18750], body="Impl PRs: https://github.com/kubevirt/kubevirt/pull/18750"),
             },
             # The issue index lost 416's entry; only 25's body enumerates.
             "issues_index": [

@@ -159,13 +159,18 @@ def build_vep_summary_table(
     # the PR's self-declared tracking issue and the tracking issue's own
     # enumerated PR list; resolve_impl_pr_ownership (shared with fetch_veps)
     # reconciles them (a reciprocated link wins on conflict). Computed once so
-    # each PR lands on a single VEP.
+    # each PR lands on a single VEP. Tracker bodies come from the board query
+    # (the reliable transport, same content as the issue) with the issue
+    # index as fallback. Board keys may be int (in-memory) or str (after a
+    # JSON cache round-trip), so look up both, as the other board readers do.
+    board_veps = indexed_context.get("board_veps", {})
     issue_bodies_by_id: dict[int, str] = {}
     for vep in veps:
+        board_vep = board_veps.get(vep.tracking_issue_id) or board_veps.get(str(vep.tracking_issue_id))
+        board_body = (board_vep or {}).get("body")
         issue = issues_by_number.get(vep.tracking_issue_id)
-        issue_bodies_by_id[vep.tracking_issue_id] = (
-            (issue.get("body") or issue.get("body_preview") or "") if issue else ""
-        )
+        issue_body = (issue.get("body") or issue.get("body_preview") or "") if issue else ""
+        issue_bodies_by_id[vep.tracking_issue_id] = board_body or issue_body
 
     pr_self_refs: dict[int, int | None] = {}
     kubevirt_impl_prs_by_number: dict[int, dict[str, Any]] = {}
