@@ -96,8 +96,9 @@ def test_days_since():
 
 
 def test_impl_pr_summary_carries_blockers_and_staleness():
+    # _impl_pr_summary measures commit age against the real clock.
     conversation = {
-        "last_commit_pushed_at": (NOW - timedelta(days=88)).isoformat(),
+        "last_commit_pushed_at": (datetime.now(UTC) - timedelta(days=88)).isoformat(),
         "days_since_last_human_activity": 4,
         "last_comment_author": "kubevirt-commenter-bot",
         "approved_count": 0,
