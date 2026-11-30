@@ -308,8 +308,8 @@ def _call_list_issues(list_issues_tool):
     """Call list_issues with cursor pagination, returning all issue dicts.
 
     The MCP list_issues tool is GraphQL-backed: each call returns
-    {issues:[...], totalCount, pageInfo{hasNextPage, endCursor}} and caps a
-    page at ~30 issues. search_issues is unusable here (GitHub's search API
+    {issues:[...], totalCount, pageInfo{hasNextPage, endCursor}} with up to
+    perPage (max 100) issues a page. search_issues is unusable here (GitHub's search API
     returns 403 rate-limit errors), so this is the sole reliable source and it
     MUST follow the endCursor - otherwise only the newest ~30 of ~169 issues
     are indexed, silently dropping older VEP tracking issues and the impl PRs
@@ -321,7 +321,8 @@ def _call_list_issues(list_issues_tool):
     cursor = None
     seen_cursors = set()
     for _page in range(30):  # safety cap (~30 pages)
-        kwargs = {"owner": "kubevirt", "repo": "enhancements", "state": "all", "perPage": 100}
+        # No state: the server rejects "all" and returns open and closed issues when state is omitted.
+        kwargs = {"owner": "kubevirt", "repo": "enhancements", "perPage": 100}
         if cursor:
             kwargs["after"] = cursor
         try:
@@ -822,7 +823,7 @@ def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any
                             result = _call_with_retry(
                                 search_issues_tool.func,
                                 query=query,
-                                per_page=per_page,
+                                perPage=per_page,
                                 page=page,
                             )
                         except TypeError:
@@ -881,23 +882,11 @@ def index_enhancements_issues(days_back: int | None = 365) -> list[dict[str, Any
                         
                         all_items.extend(items)
                         
-                        # Check if we've got all results
+                        # Check if we've got all results. A page shorter than
+                        # requested is not the end: the server may serve fewer.
                         if total_count is not None and len(all_items) >= total_count:
                             break
-                        
-                        # If we got fewer than per_page, we're done
-                        if len(items) < per_page:
-                            break
-                        
-                        # If we can't paginate (no per_page support), break after first page
-                        if page == 1 and total_count is None:
-                            # Check if we got a full page - if not, we're done
-                            if len(items) < 30:  # Default page size
-                                break
-                            # Otherwise, log that we might be missing results
-                            log(f"Warning: Search API may have more results but pagination not supported. Got {len(items)} items for {state} issues.", node="indexer", level="WARNING")
-                            break
-                        
+
                         page += 1
                         # Safety limit: don't fetch more than 10 pages (1000 items max)
                         if page > 10:
@@ -1298,7 +1287,8 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
             import json
             all_pr_items = []
             page = 1
-            max_pages = 10  # Safety limit
+            # Runaway guard only: proposal PRs never age out, so the full list is needed.
+            max_pages = 40
 
             while page <= max_pages:
                 log(f"Fetching enhancements PRs page {page}", node="indexer", level="DEBUG")
@@ -1309,10 +1299,10 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                         repo="enhancements",
                         state="all",
                         page=page,
-                        per_page=100,
+                        perPage=100,
                     )
                 except TypeError:
-                    # Tool may not support page/per_page, try without
+                    # Tool may not support page/perPage, try without
                     if page > 1:
                         break
                     try:
@@ -1342,13 +1332,15 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                         break  # No more results
                     all_pr_items.extend(prs_result)
                     log(f"  Got {len(prs_result)} PRs on page {page} (total so far: {len(all_pr_items)})", node="indexer", level="DEBUG")
-                    if len(prs_result) < 30:
-                        break  # Last page
                     page += 1
                 else:
                     break
 
-            log(f"Fetched {len(all_pr_items)} total PRs from kubevirt/enhancements across {page} page(s)", node="indexer")
+            if page > max_pages:
+                log(f"kubevirt/enhancements PR listing stopped at the {max_pages}-page cap with "
+                    f"{len(all_pr_items)} PRs, the proposal PR index may be incomplete",
+                    node="indexer", level="WARNING")
+            log(f"Fetched {len(all_pr_items)} total PRs from kubevirt/enhancements across {page - 1} page(s)", node="indexer")
 
             # Extract PR data
             prs = []
@@ -1469,14 +1461,16 @@ def _search_kubevirt_prs_referencing_veps() -> list[dict[str, Any]]:
 
         for search_query in search_queries:
             page = 1
-            max_pages = 25  # Need enough pages to cover all VEP-referencing PRs (~655 total, ~30/page)
+            max_pages = 10  # The search API serves at most 1000 results (10 pages of 100)
+            total_count = None
+            fetched = 0
 
             while page <= max_pages:
                 try:
                     result = _call_with_retry(
                         search_tool.func,
                         query=search_query,
-                        per_page=100,
+                        perPage=100,
                         page=page,
                     )
                 except TypeError:
@@ -1497,11 +1491,13 @@ def _search_kubevirt_prs_referencing_veps() -> list[dict[str, Any]]:
 
                 if isinstance(result, dict):
                     items = result.get("items", [])
+                    total_count = result.get("total_count", total_count)
                 elif isinstance(result, list):
                     items = result
 
                 if not items:
                     break
+                fetched += len(items)
 
                 for item in items:
                     if not isinstance(item, dict):
@@ -1532,9 +1528,14 @@ def _search_kubevirt_prs_referencing_veps() -> list[dict[str, Any]]:
                             "vep_issue_number": vep_issue_num,
                         })
 
-                if len(items) < 30:
+                if total_count is not None and fetched >= total_count:
                     break
                 page += 1
+
+            if page > max_pages:
+                log(f"VEP PR search {search_query!r} stopped at the {max_pages}-page cap "
+                    f"({fetched} of {total_count} results), the PR index may be incomplete",
+                    node="indexer", level="WARNING")
 
         log(f"Found {len(all_prs)} kubevirt PRs referencing VEP issues via search", node="indexer")
         for pr in sorted(all_prs, key=lambda x: x["number"], reverse=True)[:30]:
@@ -1599,7 +1600,9 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True) 
             # Fetch all pages of PRs
             all_pr_items = []
             page = 1
-            max_pages = 40  # kubevirt/kubevirt has ~13k PRs, ~30/page from MCP → ~1200 PRs
+            # Recency window, not a completeness cap: the newest ~1200 PRs, then
+            # filtered to the lookback below.
+            max_pages = 12
 
             while page <= max_pages:
                 log(f"Fetching kubevirt PRs page {page}", node="indexer", level="DEBUG")
@@ -1610,10 +1613,10 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True) 
                         repo="kubevirt",
                         state="all",
                         page=page,
-                        per_page=100,
+                        perPage=100,
                     )
                 except TypeError:
-                    # Tool may not support page/per_page, try without
+                    # Tool may not support page/perPage, try without
                     if page > 1:
                         break
                     try:
@@ -1643,13 +1646,11 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True) 
                         break  # No more results
                     all_pr_items.extend(prs_result)
                     log(f"  Got {len(prs_result)} PRs on page {page} (total so far: {len(all_pr_items)})", node="indexer", level="DEBUG")
-                    if len(prs_result) < 30:
-                        break  # Last page
                     page += 1
                 else:
                     break
 
-            log(f"Fetched {len(all_pr_items)} total PRs from kubevirt/kubevirt across {page} page(s)", node="indexer")
+            log(f"Fetched {len(all_pr_items)} total PRs from kubevirt/kubevirt across {page - 1} page(s)", node="indexer")
             prs_result = all_pr_items
 
             # prs_result is now a list from pagination above
