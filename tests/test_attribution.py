@@ -74,6 +74,77 @@ class TestExtractTrackingIssue:
         assert extract_tracking_issue("", "") is None
         assert extract_tracking_issue(None, None) is None
 
+    def test_template_comment_between_keyword_and_number(self):
+        # Real enh#490 and enh#122 bodies (VEP Metadata block, CRLF as stored):
+        # the PR template leaves an HTML comment between "Tracking issue:" and
+        # the number. enh#490's title says VEP-389, a typo for its #489.
+        enh_490 = (
+            "### VEP Metadata\r\n\r\n"
+            "**Tracking issue**: <!-- For example, https://github.com/kubevirt/enhancements/pull/2 -->  #489\r\n"
+            "**SIG label**: <!-- For example, /sig $SIG --> /sig storage\r\n"
+        )
+        enh_122 = (
+            "### VEP Metadata\r\n\r\n"
+            "**Tracking issue**: <!-- For example, https://github.com/kubevirt/enhancements/pull/2 --> #161 \r\n"
+            "**SIG label**: <!-- For example, /sig $SIG --> /sig compute\r\n"
+        )
+        assert extract_tracking_issue(
+            "VEP-389: Disk Serial Number Assignment and Visibility", enh_490
+        ) == 489
+        assert extract_tracking_issue("VEP 97.1 hypervisor feature discovery", enh_122) == 161
+
+    def test_tracking_issue_pull_url(self):
+        # Real enh#420 body: the tracking issue linked with a pull/ URL.
+        enh_420 = (
+            "### VEP Metadata\r\n\r\n"
+            "**Tracking issue**: https://github.com/kubevirt/enhancements/pull/419\r\n"
+            "**SIG label**: /sig storage\r\n"
+        )
+        assert extract_tracking_issue("VMExport externalink certificate strategy", enh_420) == 419
+
+    def test_template_example_link_ignored(self):
+        # The PR template's example link (.../pull/2) is not a reference: real
+        # enh#375 is the unfilled template, real enh#211 deleted only part of
+        # the comment and left the example as link text.
+        enh_375 = (
+            "### VEP Metadata\r\n\r\n"
+            "**Tracking issue**: <!-- For example, https://github.com/kubevirt/enhancements/pull/2 -->\r\n"
+            "**SIG label**: <!-- For example, /sig $SIG -->\r\n\r\n"
+            "### What this PR does\r\n"
+            "<!-- Please summarize the VEP update here -->\r\n\r\n"
+            "### Special notes for your reviewer\r\n"
+        )
+        enh_211 = (
+            "### VEP Metadata\r\n\r\n"
+            "**Tracking issue**: [https://github.com/kubevirt/enhancements/pull/2 -->]"
+            "(https://github.com/kubevirt/enhancements/issues/76)\r\n"
+            "**SIG label**: /sig compute\r\n"
+        )
+        assert extract_tracking_issue("OWNERS: add Barakmor1 as reviewer", enh_375) is None
+        assert extract_tracking_issue("VEP76: Update VMT status section", enh_211) == 76
+
+    def test_short_form_tracking_declaration(self):
+        # After a keyword, "kubevirt/enhancements#N" or "enhancements#N" is a
+        # declaration: it beats a footnoted issue URL and the title.
+        body = (
+            "**Tracking issue**: kubevirt/enhancements#399\n\n"
+            "This is an extension of https://github.com/kubevirt/enhancements/issues/25"
+        )
+        assert extract_tracking_issue("VEP 25.1: Multi-checkpoint", body) == 399
+        assert extract_tracking_issue("VEP-389: Disk serials", "Tracker: enhancements#489.") == 489
+
+    def test_short_form_reference_last_resort(self):
+        # Without a keyword a short form is a plain reference, like a bare
+        # issue URL (line from kv#17638). It does not beat the title, and
+        # another org's enhancements repo (a Kubernetes KEP) is not a VEP.
+        assert extract_tracking_issue(
+            "device-manager: Added secure guest capacity device plugin",
+            "- Partially addresses kubevirt/enhancements#80",
+        ) == 80
+        assert extract_tracking_issue("Some PR", "Depends on enhancements#80") == 80
+        assert extract_tracking_issue("VEP-507: Attach failures", "See kubevirt/enhancements#508") == 507
+        assert extract_tracking_issue("Some PR", "Implements kubernetes/enhancements#3063") is None
+
 
 class TestParseEnumeratedImplPrs:
     def test_issue_371_enumerates_full_cluster(self):
