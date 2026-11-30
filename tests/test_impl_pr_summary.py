@@ -20,10 +20,13 @@ from nodes.analyze_combined import (
     _is_bot_only_activity,
     analyze_combined_node,
 )
+from services.release_membership import ReleaseBoundary
 from services.response_models import AnalyzeAttentionResponse
 from state import PRInfo, VEPActivity, VEPCompliance, VEPInfo, VEPMilestone
 
 CUTOFF = datetime(2026, 10, 21, tzinfo=UTC)
+# Code-Freeze-only boundary (no branch point): the pre-branch-cut fallback.
+BOUNDARY = ReleaseBoundary(version=None, cutoff=CUTOFF)
 NOW = datetime(2026, 11, 22, tzinfo=UTC)
 
 
@@ -103,7 +106,7 @@ def test_impl_pr_summary_carries_blockers_and_staleness():
     held = _make_pr(19638, labels=["do-not-merge/hold", "sig/compute"], conversation=conversation)
     vep = _make_vep([held])
 
-    summary = _impl_pr_summary(vep, CUTOFF)
+    summary = _impl_pr_summary(vep, BOUNDARY)
 
     assert len(summary) == 1
     entry = summary[0]
@@ -124,7 +127,7 @@ def test_impl_pr_summary_filters_to_current_release():
     abandoned = _make_pr(103, state="closed")
     vep = _make_vep([current_open, previous_merged, abandoned])
 
-    summary = _impl_pr_summary(vep, CUTOFF)
+    summary = _impl_pr_summary(vep, BOUNDARY)
 
     assert [e["number"] for e in summary] == [101]
     assert summary[0]["blocking_labels"] == ["needs-rebase"]
@@ -133,7 +136,7 @@ def test_impl_pr_summary_filters_to_current_release():
     vep_all_previous = _make_vep([
         _make_pr(102, state="merged", merged_at=datetime(2026, 9, 1, tzinfo=UTC)),
     ])
-    assert _impl_pr_summary(vep_all_previous, CUTOFF) == []
+    assert _impl_pr_summary(vep_all_previous, BOUNDARY) == []
 
 
 def _indexed_context(release_phase: str) -> dict:

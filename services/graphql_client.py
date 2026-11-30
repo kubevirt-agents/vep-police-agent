@@ -16,6 +16,7 @@ from services.utils import log
 
 # GitHub GraphQL API endpoint
 GRAPHQL_API_URL = "https://api.github.com/graphql"
+REST_API_URL = "https://api.github.com"
 
 # Hardcoded repository names
 ENHANCEMENTS_REPO = "kubevirt/enhancements"
@@ -332,6 +333,13 @@ def find_project_by_title(
     return None
 
 
+def _auth_headers() -> dict[str, str]:
+    github_token = os.environ.get("GITHUB_TOKEN")
+    if not github_token:
+        raise ValueError("GITHUB_TOKEN environment variable not set")
+    return {"Authorization": f"Bearer {github_token}"}
+
+
 def execute_graphql_query(query: str, variables: dict[str, Any]) -> dict[str, Any]:
     """Execute a GraphQL query against GitHub API.
 
@@ -345,23 +353,33 @@ def execute_graphql_query(query: str, variables: dict[str, Any]) -> dict[str, An
     Raises:
         Exception: If request fails or returns errors
     """
-    github_token = os.environ.get("GITHUB_TOKEN")
-    if not github_token:
-        raise ValueError("GITHUB_TOKEN environment variable not set")
-
-    headers = {
-        "Authorization": f"Bearer {github_token}",
-        "Content-Type": "application/json",
-    }
-
     response = requests.post(
         GRAPHQL_API_URL,
         json={"query": query, "variables": variables},
-        headers=headers,
+        headers={**_auth_headers(), "Content-Type": "application/json"},
         timeout=30,
     )
     response.raise_for_status()
     return response.json()
+
+
+def fetch_merge_base_commit(owner: str, repo: str, base: str, head: str) -> dict[str, Any]:
+    """Return the merge-base commit of two refs as the REST API describes it.
+
+    Uses the REST compare endpoint because GraphQL's Comparison type does not
+    expose the merge base.
+
+    Raises:
+        Exception: If the token is missing or the request fails
+    """
+    response = requests.get(
+        f"{REST_API_URL}/repos/{owner}/{repo}/compare/{base}...{head}",
+        params={"per_page": 1},
+        headers=_auth_headers(),
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json().get("merge_base_commit") or {}
 
 
 def fetch_pr_conversation(owner: str, repo: str, number: int) -> dict[str, Any]:

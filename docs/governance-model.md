@@ -20,7 +20,8 @@ criteria the VEP promised; policy violations.
 ## Release cycle phases
 
 Phases are derived from named, reliable freeze dates. `cycle_start` is the
-**previous release's Code Freeze** (when master reopens for the next release).
+**previous release's Code Freeze** - the phase clock, not a PR-membership
+boundary (the previous release branch takes merges until GA).
 
 | Phase | Window | Focus |
 |---|---|---|
@@ -115,5 +116,8 @@ exceptions). Flag violations as attention items:
   iff it is on the board with a live Status (not Removed / Complete) and is not
   next-cycle-only. Ignore next-cycle VEPs entirely.
 - Open PR referencing an in-scope VEP = current-cycle candidate **regardless of
-  age** (staleness is an attention signal, not an exclusion). Merged PR belongs
-  to the cycle its `mergedAt` falls in. Closed-unmerged = dropped.
+  age** (staleness is an attention signal, not an exclusion). A merged impl PR
+  belongs to the previous release when it is on the previous release branch by
+  ancestry (merged to main at or before the branch point, or backported there
+  before GA). A merged proposal PR belongs to the cycle its `mergedAt` falls
+  in. Closed-unmerged = dropped.

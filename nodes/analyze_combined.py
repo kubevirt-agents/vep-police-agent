@@ -5,7 +5,7 @@ This node has access to ALL context at once and does holistic reasoning.
 """
 
 import json
-from datetime import UTC, date, datetime, time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from config.config import ANALYZE_USE_TOOLS
 from nodes.alert_formatting import build_markdown_table, build_vep_summary_table
 from services.indexer import create_indexed_context
 from services.llm_helper import invoke_llm_check
+from services.release_membership import ReleaseBoundary, release_boundary
 from services.response_models import (
     AnalyzeAttentionResponse,
     AttentionLevel,
@@ -44,27 +45,30 @@ def _load_governance_model() -> str:
     return _GOVERNANCE_MODEL_CACHE
 
 
-def classify_prs_by_release(impl_prs: list[PRInfo], cutoff: datetime) -> tuple[list[PRInfo], list[PRInfo]]:
+def classify_prs_by_release(impl_prs: list[PRInfo], boundary: ReleaseBoundary | None) -> tuple[list[PRInfo], list[PRInfo]]:
     """Classify implementation PRs as current-release vs previous-release work.
 
-    The cutoff is the cycle start date (first date in the release schedule, or
-    previous CF + 14d fallback). PRs merged before the cutoff belong to the
-    previous release; PRs merged after or still open belong to the current release.
+    Previous-release work is git ancestry, not the Code Freeze date: a PR
+    merged to main at or before the previous release's branch point, or
+    backported to that release branch before its GA, shipped in the previous
+    release (services.release_membership.ReleaseBoundary.is_previous).
 
     Returns (current_release_prs, previous_release_prs).
     Closed-not-merged (abandoned) PRs are excluded from both lists.
     Unknown-state PRs are treated as current-release (conservative) to prevent
     false exclusions when PR data is incomplete.
     """
+    if boundary is None:
+        return impl_prs, []
     current, previous = [], []
     for pr in impl_prs:
         if pr.state == "open":
             current.append(pr)
         elif pr.state == "merged" and pr.merged_at:
-            if pr.merged_at > cutoff:
-                current.append(pr)
-            else:
+            if boundary.is_previous(pr.number, pr.merged_at):
                 previous.append(pr)
+            else:
+                current.append(pr)
         elif pr.state == "merged":
             # merged_at not available - can't classify, treat as current (conservative)
             current.append(pr)
@@ -76,17 +80,17 @@ def classify_prs_by_release(impl_prs: list[PRInfo], cutoff: datetime) -> tuple[l
     return current, previous
 
 
-def _classify_effective_impl_prs(vep, release_cutoff: datetime | None) -> list[PRInfo]:
+def _classify_effective_impl_prs(vep, boundary: ReleaseBoundary | None) -> list[PRInfo]:
     """Return the implementation PRs relevant to the CURRENT release cycle.
 
-    If a VEP has implementation PRs but ALL of them predate the cycle start
-    (previous-release leftovers), treat it as having none for current-cycle
-    attention purposes - the same signal as "no impl PRs yet".
+    If a VEP has implementation PRs but ALL of them are previous-release work
+    by ancestry, treat it as having none for current-cycle attention purposes
+    - the same signal as "no impl PRs yet".
     """
     impl_prs = vep.implementation_prs or []
-    if not impl_prs or not release_cutoff:
+    if not impl_prs or boundary is None:
         return impl_prs
-    current, previous = classify_prs_by_release(impl_prs, release_cutoff)
+    current, previous = classify_prs_by_release(impl_prs, boundary)
     if current:
         return current
     if previous:
@@ -116,7 +120,7 @@ def _days_since(timestamp: str | None, now: datetime) -> int | None:
     return max(0, (now - parsed).days)
 
 
-def _impl_pr_summary(vep, release_cutoff: datetime | None) -> list[dict[str, Any]]:
+def _impl_pr_summary(vep, boundary: ReleaseBoundary | None) -> list[dict[str, Any]]:
     """Compact current-release impl-PR view for the design-phase LLM context.
 
     Full implementation_prs are stripped during design phase (impl completeness
@@ -127,7 +131,7 @@ def _impl_pr_summary(vep, release_cutoff: datetime | None) -> list[dict[str, Any
     """
     now = datetime.now(UTC)
     summary = []
-    for pr in _classify_effective_impl_prs(vep, release_cutoff):
+    for pr in _classify_effective_impl_prs(vep, boundary):
         conversation = pr.conversation or {}
         last_commit_at = conversation.get("last_commit_pushed_at")
         summary.append({
@@ -143,6 +147,22 @@ def _impl_pr_summary(vep, release_cutoff: datetime | None) -> list[dict[str, Any
             "changes_requested_unaddressed": conversation.get("changes_requested_unaddressed", False),
         })
     return summary
+
+
+def _previous_release_work(vep, boundary: ReleaseBoundary | None) -> list[str]:
+    """One fact per impl PR that already shipped in the previous release.
+
+    Design phase strips implementation_prs, so landed work would otherwise
+    vanish from the LLM's view; these facts keep the "Already-designed and
+    landed work" rule judgeable without leaking the full PR list.
+    """
+    if boundary is None or not boundary.version:
+        return []
+    return [
+        f"kubevirt#{pr.number} shipped in {boundary.version}"
+        for pr in vep.implementation_prs or []
+        if pr.state == "merged" and pr.merged_at and boundary.is_previous(pr.number, pr.merged_at)
+    ]
 
 
 def _is_bot_only_activity(conversation: dict[str, Any]) -> bool:
@@ -311,7 +331,7 @@ def _prefill_phase_risk_attention(
 
 
 def _generic_fallback_attention(
-    vep, release_phase: str, phase_detail: dict[str, Any], release_cutoff: datetime | None,
+    vep, release_phase: str, phase_detail: dict[str, Any], boundary: ReleaseBoundary | None,
 ) -> dict[str, Any]:
     """Deterministic best-effort attention when the LLM didn't produce one.
 
@@ -360,7 +380,7 @@ def _generic_fallback_attention(
         }
 
     # development / stabilization
-    effective_prs = _classify_effective_impl_prs(vep, release_cutoff)
+    effective_prs = _classify_effective_impl_prs(vep, boundary)
     if effective_prs:
         done_states = ("merged", "closed", "unknown")
         all_done = all(pr.state in done_states for pr in effective_prs)
@@ -396,7 +416,7 @@ def _generic_fallback_attention(
     }
 
 
-def _apply_all_merged_shortcut(vep, release_phase: str, release_cutoff: datetime | None) -> None:
+def _apply_all_merged_shortcut(vep, release_phase: str, boundary: ReleaseBoundary | None) -> None:
     """Force attention to "ok" once nothing is left open for the current release.
 
     Mirrors the pre-attention-contract "fully landed" shortcut: regardless of
@@ -409,7 +429,7 @@ def _apply_all_merged_shortcut(vep, release_phase: str, release_cutoff: datetime
     if not hasattr(vep, 'analysis') or not vep.analysis or not vep.analysis.get("attention"):
         return
 
-    effective_prs = _classify_effective_impl_prs(vep, release_cutoff)
+    effective_prs = _classify_effective_impl_prs(vep, boundary)
     if not effective_prs:
         return
     if any(pr.state == "open" for pr in effective_prs):
@@ -493,19 +513,18 @@ def analyze_combined_node(state: VEPState) -> Any:
     board_veps = indexed_context.get("board_veps", {})
     phase_detail = indexed_context.get("phase_detail", {})
 
-    # Parse cycle start date for release-aware PR classification
-    cycle_start_str = indexed_context.get("cycle_start_date")
-    release_cutoff: datetime | None = None
-    if cycle_start_str:
-        try:
-            release_cutoff = datetime.combine(
-                date.fromisoformat(cycle_start_str), time.min, tzinfo=UTC
-            )
-            log(f"Release cutoff for PR classification: cycle_start_date={cycle_start_str}", node="analyze_combined")
-        except (ValueError, TypeError):
-            log(f"Could not parse cycle_start_date: {cycle_start_str}", node="analyze_combined", level="WARNING")
+    # Release boundary for current vs previous-release PR classification
+    # (git ancestry for impl PRs; falls back to the previous Code Freeze when
+    # the previous release branch cannot be compared - services.release_membership)
+    boundary = release_boundary(indexed_context)
+    if boundary is not None:
+        log(
+            "Release boundary for PR classification: previous release "
+            f"{boundary.version or 'unknown'}, cutoff {boundary.cutoff.isoformat()}",
+            node="analyze_combined",
+        )
     else:
-        log("Release-aware PR classification disabled: no cycle_start_date available", node="analyze_combined", level="WARNING")
+        log("Release-aware PR classification disabled: no cycle start date or branch point available", node="analyze_combined", level="WARNING")
 
     # Extract phase_risks from VEPs for focused analysis
     phase_risks = []
@@ -555,6 +574,9 @@ INPUT: Each VEP has raw context data from fetch nodes:
 - context.compliance: {{pr_state, sig_labels, implementation_prs, template sections}}
 - context.exceptions: {{exception_issue_number, exception_issue_state, has_post_ef_commits, has_post_cf_commits}}
 - context.phase_risks: {{has_risks, phase, proposal_pr, stale_impl_prs, missing_impl_prs, days_to_deadline, risk_level}}
+- Each VEP carries "previous_release_work": one fact per impl PR that already
+  shipped in the previous release (e.g. "kubevirt#424242 shipped in v1.10").
+  Read it as landed work, not current-cycle progress.
 - During the design phase each VEP carries "impl_pr_summary" instead of implementation_prs:
   its current-release impl PRs reduced to {{number, title, state, blocking_labels, staleness}}.
   Use it ONLY for the blocked-implementation guard (see RELEASE-AWARENESS in the user
@@ -693,9 +715,10 @@ and issue category - consolidate related issues into a single alert."""
         veps_data = []
         for vep in batch_veps:
             d = vep.model_dump(mode='json')
+            d["previous_release_work"] = _previous_release_work(vep, boundary)
             if release_phase == "design":
                 d.pop("implementation_prs", None)
-                d["impl_pr_summary"] = _impl_pr_summary(vep, release_cutoff)
+                d["impl_pr_summary"] = _impl_pr_summary(vep, boundary)
             board = d.get("board_fields")
             if isinstance(board, dict):
                 board.pop("impl_prs", None)
@@ -738,9 +761,13 @@ For EVERY VEP (skip any with "_deterministic_attention" in analysis):
    "attention": {{attention_level, attention_reasons, health_summary, compliance_flags,
    suggested_action, staleness, phase}}}}.
 
-RELEASE-AWARENESS: PRs merged before the cycle start date ({cycle_start_str or 'unknown'})
-are PREVIOUS-RELEASE work, not current-release progress. Ignore previous-release PRs when
-judging completeness - only current-release PRs matter.
+RELEASE-AWARENESS: an impl PR that shipped in the previous release is NOT current-release
+progress. Membership follows git ancestry, not dates: a PR merged to main at or before the
+previous release's branch point, or backported to that release branch before its GA,
+shipped in the previous release - each VEP's previous_release_work lists those PRs as
+facts, and during design phase impl_pr_summary covers only the current-release ones.
+Proposal PRs merged before the previous Code Freeze are previous-release work. Ignore
+previous-release PRs when judging completeness - only current-release PRs matter.
 EXCEPTION: a proposal merged or approved before the cycle start still covers the design
 requirement for the stage it targeted (governance model, "Already-designed and landed
 work") - a newly opened proposal PR is not required once the targeted stage's design is
@@ -825,7 +852,7 @@ VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and
                 vep.analysis = {}
             fallback_count += 1
             try:
-                attention = _generic_fallback_attention(vep, release_phase, phase_detail, release_cutoff)
+                attention = _generic_fallback_attention(vep, release_phase, phase_detail, boundary)
                 _set_vep_attention(vep, attention)
                 log(f"Generated fallback attention for {vep.name}: {vep.analysis['attention']['attention_level']}", node="analyze_combined", level="DEBUG")
             except (ValueError, TypeError, ValidationError) as e:
@@ -838,7 +865,7 @@ VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and
     # of what the LLM/fallback guessed.
     for vep in updated_veps:
         try:
-            _apply_all_merged_shortcut(vep, release_phase, release_cutoff)
+            _apply_all_merged_shortcut(vep, release_phase, boundary)
         except (ValueError, TypeError, ValidationError) as e:
             log(f"Landed shortcut failed for {vep.name}: {e}", node="analyze_combined", level="WARNING")
 

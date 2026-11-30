@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from services.attribution import extract_tracking_issue
-from services.graphql_client import fetch_pr_conversation
+from services.graphql_client import fetch_merge_base_commit, fetch_pr_conversation
 from services.mcp_factory import get_mcp_tools_by_name
 from services.utils import log
 
@@ -451,14 +451,20 @@ def _process_schedule_content(schedule_content: Any, version: str, sorted_versio
         "release_phase": phase,
     }
 
-def _fetch_previous_release_code_freeze(get_file_tool, versions: list[str], current_version: str) -> str | None:
-    """Fetch the previous release's code freeze date.
+def _fetch_previous_release_info(get_file_tool, versions: list[str], current_version: str) -> dict[str, Any] | None:
+    """Fetch the previous release's schedule facts and branch point.
 
-    The code freeze date is when the release branch is cut from main.
-    PRs merged to main before this date belong to the previous release;
-    PRs merged after belong to the current release.
+    The previous release's Code Freeze opens the current cycle on main, but its
+    release branch kept accepting code after that: everything on main up to the
+    branch point plus pre-GA backports. The branch point is the merge base of
+    main and the release branch, fetched via the REST compare endpoint; with
+    it, implementation-PR membership can follow git ancestry
+    (services.release_membership) instead of the Code Freeze date.
 
-    Returns ISO date string (e.g. "2026-02-25") or None if unavailable.
+    Returns {"version", "branch", "code_freeze", "ga", "branch_point",
+    "branch_point_pr"} - branch_point/branch_point_pr are None when the branch
+    does not exist yet or the comparison fails - or None when the previous
+    release's schedule is unavailable.
     """
     # Find the version right after current in the sorted list (sorted newest-first)
     try:
@@ -469,7 +475,7 @@ def _fetch_previous_release_code_freeze(get_file_tool, versions: list[str], curr
         return None
 
     prev_version = versions[idx + 1]
-    log(f"Fetching previous release ({prev_version}) code freeze date", node="indexer")
+    log(f"Fetching previous release ({prev_version}) info", node="indexer")
 
     try:
         schedule_path = f"releases/{prev_version}/schedule.md"
@@ -492,7 +498,38 @@ def _fetch_previous_release_code_freeze(get_file_tool, versions: list[str], curr
             log(f"Previous release {prev_version} code freeze: {cf_date}", node="indexer")
         else:
             log(f"Could not parse code freeze from {prev_version} schedule", node="indexer", level="WARNING")
-        return cf_date
+
+        ver_match = re.match(r"v?(\d+)\.(\d+)", prev_version)
+        branch = f"release-{ver_match.group(1)}.{ver_match.group(2)}" if ver_match else None
+        info: dict[str, Any] = {
+            "version": prev_version,
+            "branch": branch,
+            "code_freeze": cf_date,
+            "ga": prev_result.get("release_deadlines", {}).get("ga"),
+            "branch_point": None,
+            "branch_point_pr": None,
+        }
+
+        if branch:
+            try:
+                commit = fetch_merge_base_commit("kubevirt", "kubevirt", "main", branch)
+                commit_info = (commit or {}).get("commit") or {}
+                info["branch_point"] = (commit_info.get("committer") or {}).get("date")
+                pr_match = re.search(r"Merge pull request #(\d+)", commit_info.get("message") or "")
+                if pr_match:
+                    info["branch_point_pr"] = int(pr_match.group(1))
+                if info["branch_point"]:
+                    log(f"Previous release branch point: {info['branch_point']} "
+                        f"(PR #{info['branch_point_pr']})", node="indexer")
+                else:
+                    log(f"Compare with {branch} returned no merge base commit", node="indexer", level="WARNING")
+            except Exception as e:
+                # The branch is cut after Code Freeze, so early in a cycle it
+                # does not exist yet; membership then falls back to the Code
+                # Freeze boundary in services.release_membership.
+                log(f"Could not compare main with {branch}: {e}", node="indexer", level="WARNING")
+
+        return info
     except Exception as e:
         log(f"Error fetching previous release schedule: {e}", node="indexer", level="WARNING")
         return None
@@ -678,9 +715,13 @@ def index_release_schedule() -> dict[str, Any] | None:
                     if schedule_content and len(str(schedule_content)) > 100:
                         log(f"Found release schedule for {version} ({'newest available' if in_main_loop else 'fallback'})", node="indexer")
                         result = _process_schedule_content(schedule_content, version, sorted_versions if in_main_loop else None)
-                        # Also fetch the previous release's code freeze date
-                        result["previous_release_code_freeze"] = _fetch_previous_release_code_freeze(
+                        # Also fetch the previous release's schedule facts and branch point
+                        previous_release_info = _fetch_previous_release_info(
                             get_file_tool, sorted_versions, version
+                        )
+                        result["previous_release"] = previous_release_info
+                        result["previous_release_code_freeze"] = (
+                            previous_release_info.get("code_freeze") if previous_release_info else None
                         )
                         return result
                 except (OSError, ValueError, TypeError, KeyError) as e:
@@ -706,8 +747,12 @@ def index_release_schedule() -> dict[str, Any] | None:
                 if schedule_content and len(str(schedule_content)) > 100:
                     log(f"Found release schedule for {version} ({'newest available' if in_main_loop else 'fallback'})", node="indexer")
                     result = _process_schedule_content(schedule_content, version, sorted_versions if in_main_loop else None)
-                    result["previous_release_code_freeze"] = _fetch_previous_release_code_freeze(
+                    previous_release_info = _fetch_previous_release_info(
                         get_file_tool, fallback_versions, version
+                    )
+                    result["previous_release"] = previous_release_info
+                    result["previous_release_code_freeze"] = (
+                        previous_release_info.get("code_freeze") if previous_release_info else None
                     )
                     return result
             except (ValueError, TypeError, KeyError, RuntimeError):
@@ -3077,6 +3122,7 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     }
     indexed_context["release_phase"] = release_info.get("release_phase", "unknown") if release_info else "unknown"
     indexed_context["release_deadlines"] = release_info.get("release_deadlines", {}) if release_info else {}
+    indexed_context["previous_release"] = release_info.get("previous_release") if release_info else None
     indexed_context["previous_release_code_freeze"] = release_info.get("previous_release_code_freeze") if release_info else None
 
     # Compute cycle_start_date. The current cycle opens when the *previous*

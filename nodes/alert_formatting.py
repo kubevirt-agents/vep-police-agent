@@ -7,13 +7,13 @@ Provides utilities to build per-VEP summary tables with:
 - Status comments from the VEP's attention assessment
 """
 
-import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import Any
 
 from services.attribution import resolve_impl_pr_ownership
 from services.indexer import create_indexed_context
+from services.release_membership import release_boundary
 from services.utils import log
 
 
@@ -140,6 +140,12 @@ def build_vep_summary_table(
     for pr in kubevirt_prs:
         if isinstance(pr, dict) and pr.get("number"):
             prs_by_number[pr["number"]] = pr
+
+    # Release membership for the impl-PR cycle filter below: git ancestry
+    # (previous release's branch point plus pre-GA backports), falling back to
+    # the previous Code Freeze when the branch point is unknown
+    # (services.release_membership). Proposal PRs stay on the Code Freeze date.
+    boundary = release_boundary(indexed_context)
 
     # Build a lookup from issue number to issue data
     issues_by_number = {}
@@ -333,13 +339,13 @@ def build_vep_summary_table(
                 node="alert_formatting")
 
         # Cycle-window filter. Open PRs are current-cycle candidates regardless
-        # of age. A merged PR belongs to the cycle its merge date falls in: a PR
-        # merged on or before the previous release's Code Freeze (== cycle_start)
-        # is previous-cycle work. A PR we cannot verify as open or as merged
-        # in-window is dropped rather than left stale on the board.
-        cycle_start_date = indexed_context.get("cycle_start_date")
-        if cycle_start_date:
-            cycle_start = date.fromisoformat(cycle_start_date)
+        # of age. A merged PR is previous-release work when it is on the
+        # previous release branch by ancestry: merged to main at or before the
+        # branch point, or backported to the branch before that release's GA
+        # (services.release_membership.ReleaseBoundary.is_previous). A PR we
+        # cannot verify as open or as merged in-window is dropped rather than
+        # left stale on the board.
+        if boundary is not None:
             before_count = len(impl_prs)
             filtered = []
             for p in impl_prs:
@@ -354,73 +360,18 @@ def build_vep_summary_table(
                 if state == "open":
                     filtered.append(p)
                     continue
-                merged_date = _to_merged_date(merged_at)
-                if merged_date is not None and merged_date > cycle_start:
+                if _to_merged_date(merged_at) is not None and not boundary.is_previous(
+                    p["number"], merged_at
+                ):
                     filtered.append(p)
                     continue
                 impl_pr_numbers.discard(p["number"])
             impl_prs = filtered
             removed = before_count - len(impl_prs)
             if removed:
-                log(f"VEP {vep.name}: filtered {removed} out-of-cycle impl PR(s) "
-                    f"(cycle start: {cycle_start_date})",
+                log(f"VEP {vep.name}: filtered {removed} previous-release impl PR(s) "
+                    f"(boundary: {boundary.cutoff.isoformat()})",
                     node="alert_formatting")
-
-        # Filter out borderline impl PRs that were backported to the previous release.
-        # PRs merged early in the cycle (before midpoint of cycle_start to EF) that
-        # have cherry-picks targeting the previous release branch are previous-cycle
-        # work that happened to land during the transition period.
-        ef_date_str = indexed_context.get("release_deadlines", {}).get("enhancement_freeze")
-        current_release = indexed_context.get("current_release", "")
-        if cycle_start_date and ef_date_str and current_release:
-            cycle_start_d = date.fromisoformat(cycle_start_date) if isinstance(cycle_start_date, str) else cycle_start_date
-            ef_date_clean = ef_date_str.split('T')[0] if 'T' in ef_date_str else ef_date_str
-            ef_date_d = date.fromisoformat(ef_date_clean) if isinstance(ef_date_str, str) else ef_date_str
-            midpoint = cycle_start_d + (ef_date_d - cycle_start_d) / 2
-            # Derive previous release branch name (e.g., "v1.9" -> "release-1.8")
-            ver_match = re.match(r'v?(\d+)\.(\d+)', current_release)
-            if ver_match:
-                major, minor = int(ver_match.group(1)), int(ver_match.group(2))
-                prev_branch = f"release-{major}.{minor - 1}"
-                # Build set of PR numbers that have backports to previous release
-                backported_prs = set()
-                for pr in kubevirt_prs:
-                    if not isinstance(pr, dict):
-                        continue
-                    if pr.get("base_ref") == prev_branch:
-                        body = pr.get("body_preview", "") or pr.get("body", "") or ""
-                        title = pr.get("title", "") or ""
-                        # Cherry-pick PRs reference original via "Cherry pick of #NNNNN" or "#NNNNN" in title
-                        refs = re.findall(r'(?:#|/pull/)(\d+)', f"{title} {body}")
-                        for ref in refs:
-                            backported_prs.add(int(ref))
-                # Filter impl PRs merged in the borderline window that were backported
-                before_count = len(impl_prs)
-                filtered = []
-                for p in impl_prs:
-                    merged_at = p.get("_merged_at")
-                    if not merged_at:
-                        pr_idx = prs_by_number.get(p["number"])
-                        if pr_idx:
-                            merged_at = pr_idx.get("merged_at")
-                    if merged_at and p["number"] in backported_prs:
-                        try:
-                            if isinstance(merged_at, str):
-                                merged_date = date.fromisoformat(merged_at.replace('Z', '+00:00').split('T')[0] if 'T' in merged_at else merged_at)
-                            else:
-                                merged_date = merged_at.date() if hasattr(merged_at, 'date') else merged_at
-                            if merged_date <= midpoint:
-                                impl_pr_numbers.discard(p["number"])
-                                continue
-                        except (ValueError, TypeError):
-                            pass
-                    filtered.append(p)
-                impl_prs = filtered
-                removed = before_count - len(impl_prs)
-                if removed:
-                    log(f"VEP {vep.name}: filtered {removed} backported borderline impl PR(s) "
-                        f"(merged before {midpoint}, backported to {prev_branch})",
-                        node="alert_formatting")
 
         # Strip internal fields before output
         impl_prs = [{"number": p["number"], "url": p["url"]} for p in impl_prs]
