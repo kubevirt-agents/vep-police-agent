@@ -30,11 +30,15 @@ from services import indexer
 from state import VEPActivity, VEPCompliance, VEPInfo, VEPMilestone
 
 # Real freeze/GA dates (kubevirt/sig-release releases/<v>/schedule.md).
+# v1.6-v1.8 only pad the directory listing for the walk-cap test; their
+# dates are approximate, and the v1.12 row is synthetic.
 SCHEDULES = {
+    "v1.6": {"vep_freeze": "2025/01/15", "code_freeze": "2025/02/19", "ga": "2025/03/19"},
+    "v1.7": {"vep_freeze": "2025/04/09", "code_freeze": "2025/05/14", "ga": "2025/06/11"},
+    "v1.8": {"vep_freeze": "2025/06/11", "code_freeze": "2025/07/16", "ga": "2025/08/13"},
     "v1.9": {"vep_freeze": "2026/07/08", "code_freeze": "2026/08/12", "ga": "2026/09/23"},
     "v1.10": {"vep_freeze": "2026/09/02", "code_freeze": "2026/10/21", "ga": "2026/11/18"},
     "v1.11": {"vep_freeze": "2027/01/06", "code_freeze": "2027/02/24", "ga": "2027/03/24"},
-    # Synthetic next cycle: only used to test the boundary while v1.11 exists.
     "v1.12": {"vep_freeze": "2027/04/28", "code_freeze": "2027/06/16", "ga": "2027/07/14"},
 }
 
@@ -204,8 +208,8 @@ def test_board_update_targets_the_indexed_release(monkeypatch):
     resolved = []
 
     def _record(version):
+        # Implicit None return skips the update path after resolution.
         resolved.append(version)
-        return None  # skip the update path after resolution
 
     monkeypatch.setattr(update_project_board_module, "_resolve_board_number", _record)
 

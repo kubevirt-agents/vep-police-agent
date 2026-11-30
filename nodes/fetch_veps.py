@@ -316,7 +316,11 @@ def fetch_veps_node(state: VEPState) -> Any:
     if index_alerts:
         log(f"Index incomplete: {index_alerts[0]['message']}", node="fetch_veps", level="WARNING")
 
-    current_release = state.get("current_release") or indexed_context.get("current_release", DEFAULT_RELEASE)
+    # The indexed context is the single source of the current release: it is
+    # the version the board items were read under, and a stale state value
+    # (previous cycle, before a release switch) must not keep the cycle on
+    # the previous release's board.
+    current_release = indexed_context.get("current_release") or state.get("current_release") or DEFAULT_RELEASE
 
     # Get source data
     board_veps = indexed_context.get("board_veps", {})  # Dict[issue_number -> board_data]

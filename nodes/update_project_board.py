@@ -77,8 +77,13 @@ def update_project_board_node(state: VEPState) -> Any:
         last_check_times["update_project_board"] = datetime.now(UTC)
         return {"last_check_times": last_check_times}
 
-    # Resolve the project board number from the current release version
-    current_release = state.get("current_release")
+    # Resolve the board from the same indexed context the board items were
+    # read from, so the write always targets the release that was read: the
+    # item ids below belong to that board, and a stale state.current_release
+    # must not redirect writes to the previous release's board.
+    index_cache_minutes = state.get("index_cache_minutes", 60)
+    indexed_context = create_indexed_context(cache_max_age_minutes=index_cache_minutes)
+    current_release = indexed_context.get("current_release") or state.get("current_release")
     board_number = _resolve_board_number(current_release)
     if board_number is None:
         log(f"Cannot resolve project board for release '{current_release}', skipping board update",
@@ -108,8 +113,6 @@ def update_project_board_node(state: VEPState) -> Any:
         return {"last_check_times": last_check_times}
 
     # Get board_veps from indexed context for item_id lookup
-    index_cache_minutes = state.get("index_cache_minutes", 60)
-    indexed_context = create_indexed_context(cache_max_age_minutes=index_cache_minutes)
     board_veps = indexed_context.get("board_veps", {})
 
     updated = 0

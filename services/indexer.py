@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -500,7 +501,71 @@ def _process_schedule_content(schedule_content: Any, version: str, sorted_versio
         "release_phase": phase,
     }
 
-def _fetch_previous_release_info(get_file_tool, versions: list[str], current_version: str) -> dict[str, Any] | None:
+# How many newest schedules the release selection reads before giving up.
+# The walk normally stops at the first release whose GA has passed (two to
+# three directories deep); the cap bounds the read count when GA parsing
+# regresses and every schedule looks unparseable.
+_SCHEDULE_WALK_LIMIT = 5
+
+
+def _select_current_version(
+    sorted_versions: list[str],
+    fetch_schedule: Callable[[str], Any],
+    all_versions: list[str] | None = None,
+) -> tuple[str | None, dict[str, dict[str, Any]]]:
+    """Pick the current release: the lowest version whose GA is still ahead.
+
+    The newest schedule directory can appear while the previous release has
+    not GA'd yet (the v1.11 schedule merged one day before the v1.10 GA), so
+    newest-wins switches releases early. Walking newest to oldest and
+    stopping at the first version whose GA has passed yields the lowest
+    version whose GA is ahead - the release that has not shipped. GA day
+    counts as shipped, matching the phase clock.
+
+    A version with no readable schedule or no parseable GA is not a
+    candidate, but the walk passes it: an older version may still be the
+    lowest one ahead, and a newer unreadable one cannot be proven ahead.
+    When no GA is known ahead (right after a GA, before the next schedule
+    exists), the newest readable schedule wins, as before.
+
+    Returns the selected version (None when nothing is readable) and the
+    processed schedule of every version read, keyed by version.
+    """
+    today = datetime.now(UTC).date()
+
+    processed: dict[str, dict[str, Any]] = {}
+    lowest_ahead: str | None = None
+    for version in sorted_versions[:_SCHEDULE_WALK_LIMIT]:
+        schedule_content = fetch_schedule(version)
+        if not schedule_content or len(str(schedule_content)) <= 100:
+            continue
+        result = _process_schedule_content(schedule_content, version, all_versions)
+        processed[version] = result
+        ga = (result.get("release_deadlines") or {}).get("ga")
+        if not ga:
+            continue
+        if date.fromisoformat(ga) > today:
+            lowest_ahead = version
+        else:
+            log(f"GA of {version} has passed ({ga}), stopping release search", node="indexer")
+            break
+
+    selected = lowest_ahead
+    if selected is None and processed:
+        selected = next(iter(processed))
+        log(f"No release with a GA still ahead, falling back to newest schedule {selected}",
+            node="indexer", level="WARNING")
+    elif selected is not None:
+        log(f"Current release {selected}: lowest version whose GA is still ahead", node="indexer")
+    return selected, processed
+
+
+def _fetch_previous_release_info(
+    get_file_tool,
+    versions: list[str],
+    current_version: str,
+    processed_schedules: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     """Fetch the previous release's schedule facts and branch point.
 
     The previous release's Code Freeze opens the current cycle on main, but its
@@ -509,6 +574,10 @@ def _fetch_previous_release_info(get_file_tool, versions: list[str], current_ver
     main and the release branch, fetched via the REST compare endpoint; with
     it, implementation-PR membership can follow git ancestry
     (services.release_membership) instead of the Code Freeze date.
+
+    processed_schedules carries schedules already read by the release
+    selection, so a previous release the walk already visited is not fetched
+    again.
 
     Returns {"version", "branch", "code_freeze", "ga", "branch_point",
     "branch_point_pr"} - branch_point/branch_point_pr are None when the branch
@@ -527,21 +596,23 @@ def _fetch_previous_release_info(get_file_tool, versions: list[str], current_ver
     log(f"Fetching previous release ({prev_version}) info", node="indexer")
 
     try:
-        schedule_path = f"releases/{prev_version}/schedule.md"
-        try:
-            schedule_content = get_file_tool.func(
-                owner="kubevirt", repo="sig-release", path=schedule_path
-            )
-        except TypeError:
-            schedule_content = get_file_tool.func(
-                path=f"kubevirt/sig-release/{schedule_path}"
-            )
+        prev_result = (processed_schedules or {}).get(prev_version)
+        if prev_result is None:
+            schedule_path = f"releases/{prev_version}/schedule.md"
+            try:
+                schedule_content = get_file_tool.func(
+                    owner="kubevirt", repo="sig-release", path=schedule_path
+                )
+            except TypeError:
+                schedule_content = get_file_tool.func(
+                    path=f"kubevirt/sig-release/{schedule_path}"
+                )
 
-        if not schedule_content or len(str(schedule_content)) <= 100:
-            log(f"No valid schedule for {prev_version}", node="indexer", level="WARNING")
-            return None
+            if not schedule_content or len(str(schedule_content)) <= 100:
+                log(f"No valid schedule for {prev_version}", node="indexer", level="WARNING")
+                return None
 
-        prev_result = _process_schedule_content(schedule_content, prev_version)
+            prev_result = _process_schedule_content(schedule_content, prev_version)
         cf_date = prev_result.get("release_deadlines", {}).get("code_freeze")
         if cf_date:
             log(f"Previous release {prev_version} code freeze: {cf_date}", node="indexer")
@@ -588,8 +659,9 @@ def index_release_schedule() -> dict[str, Any] | None:
     """Index the current release schedule from kubevirt/sig-release.
 
     Lists the releases directory, finds all versions, sorts numerically,
-    and fetches the schedule for the newest release.
-    
+    and selects the current release by GA date: the lowest version whose
+    GA is still ahead (see _select_current_version).
+
     Returns:
         Dict with current_release version and release_schedule data, or None if not found
     """
@@ -733,79 +805,55 @@ def index_release_schedule() -> dict[str, Any] | None:
             # Sort numerically (v1.11 > v1.8)
             sorted_versions = _sort_versions_numerically(found_versions)
             log(f"Found {len(sorted_versions)} release versions: {sorted_versions[:5]}...", node="indexer")
-
-            # Try the newest versions first
-            in_main_loop = True
-            for version in sorted_versions:
-                try:
-                    schedule_path = f"releases/{version}/schedule.md"
-                    log(f"Trying to fetch schedule for {version}", node="indexer")
-
-                    # Try different parameter formats
-                    try:
-                        schedule_content = get_file_tool.func(
-                            owner="kubevirt",
-                            repo="sig-release",
-                            path=schedule_path
-                        )
-                    except TypeError:
-                        try:
-                            schedule_content = get_file_tool.func(
-                                path=f"kubevirt/sig-release/{schedule_path}"
-                            )
-                        except TypeError:
-                            schedule_content = get_file_tool.func(
-                                owner="kubevirt",
-                                repo="sig-release",
-                                path=schedule_path,
-                                branch="main"
-                            )
-
-                    if schedule_content and len(str(schedule_content)) > 100:
-                        log(f"Found release schedule for {version} ({'newest available' if in_main_loop else 'fallback'})", node="indexer")
-                        result = _process_schedule_content(schedule_content, version, sorted_versions if in_main_loop else None)
-                        # Also fetch the previous release's schedule facts and branch point
-                        previous_release_info = _fetch_previous_release_info(
-                            get_file_tool, sorted_versions, version
-                        )
-                        result["previous_release"] = previous_release_info
-                        result["previous_release_code_freeze"] = (
-                            previous_release_info.get("code_freeze") if previous_release_info else None
-                        )
-                        return result
-                except (OSError, ValueError, TypeError, KeyError) as e:
-                    log(f"Error fetching schedule for {version}: {e}", node="indexer", level="DEBUG")
-                    continue
         else:
             log("Could not extract version numbers from releases directory", node="indexer", level="WARNING")
+            # Fallback: try common recent versions if directory listing failed
+            log("Falling back to trying common recent versions", node="indexer")
+            sorted_versions = None
 
-        # Fallback: try common recent versions if directory listing failed
-        log("Falling back to trying common recent versions", node="indexer")
-        fallback_versions = _sort_versions_numerically(["v1.11", "v1.10", "v1.9", "v1.8", "v1.7"])
+        candidate_versions = sorted_versions or _sort_versions_numerically(
+            ["v1.11", "v1.10", "v1.9", "v1.8", "v1.7"]
+        )
 
-        in_main_loop = False
-        for version in fallback_versions:
+        def _fetch_schedule(version: str) -> Any:
+            schedule_path = f"releases/{version}/schedule.md"
             try:
-                schedule_path = f"releases/{version}/schedule.md"
-                schedule_content = get_file_tool.func(
-                    owner="kubevirt",
-                    repo="sig-release",
-                    path=schedule_path
-                )
+                try:
+                    return get_file_tool.func(
+                        owner="kubevirt",
+                        repo="sig-release",
+                        path=schedule_path
+                    )
+                except TypeError:
+                    try:
+                        return get_file_tool.func(
+                            path=f"kubevirt/sig-release/{schedule_path}"
+                        )
+                    except TypeError:
+                        return get_file_tool.func(
+                            owner="kubevirt",
+                            repo="sig-release",
+                            path=schedule_path,
+                            branch="main"
+                        )
+            except Exception as e:
+                log(f"Error fetching schedule for {version}: {e}", node="indexer", level="DEBUG")
+                return None
 
-                if schedule_content and len(str(schedule_content)) > 100:
-                    log(f"Found release schedule for {version} ({'newest available' if in_main_loop else 'fallback'})", node="indexer")
-                    result = _process_schedule_content(schedule_content, version, sorted_versions if in_main_loop else None)
-                    previous_release_info = _fetch_previous_release_info(
-                        get_file_tool, fallback_versions, version
-                    )
-                    result["previous_release"] = previous_release_info
-                    result["previous_release_code_freeze"] = (
-                        previous_release_info.get("code_freeze") if previous_release_info else None
-                    )
-                    return result
-            except (ValueError, TypeError, KeyError, RuntimeError):
-                continue
+        selected, processed = _select_current_version(
+            candidate_versions, _fetch_schedule, all_versions=sorted_versions
+        )
+        if selected:
+            result = processed[selected]
+            # Also fetch the previous release's schedule facts and branch point
+            previous_release_info = _fetch_previous_release_info(
+                get_file_tool, candidate_versions, selected, processed_schedules=processed
+            )
+            result["previous_release"] = previous_release_info
+            result["previous_release_code_freeze"] = (
+                previous_release_info.get("code_freeze") if previous_release_info else None
+            )
+            return result
                     
     except (OSError, ValueError, TypeError, KeyError) as e:
         log(f"Error in index_release_schedule: {e}", node="indexer", level="WARNING")
