@@ -137,3 +137,12 @@ def get_project_board_for_version(version: str | None) -> int | None:
     return VERSION_PROJECT_BOARDS.get(v)
 
 
+def get_release_team_logins(version: str | None) -> list[str]:
+    """Get the release-team logins for a version string like 'v1.11' or '1.11'.
+
+    The list rotates every cycle and is maintained per release in config.
+    """
+    from .config import RELEASE_TEAM_LOGINS
+    if not version:
+        return []
+    return RELEASE_TEAM_LOGINS.get(version.lstrip("v"), [])

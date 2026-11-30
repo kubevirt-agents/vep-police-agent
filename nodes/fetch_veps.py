@@ -2,17 +2,41 @@
 
 Constructs VEPInfo objects directly from indexed data (board_veps, issues, files)
 without using LLM, making it fast, reliable, and not subject to token limits.
+
+Also computes the tracker-scope signals in code: the scope class (out /
+committed / declared / undeclared) from owner statements, the board Status and
+the tracker body, plus the pending-ask (ping) detection on the tracker
+comments. Owner intent for a release often lives only in those comments, and
+the audit showed treating every board item as committed work produces false
+alarms.
 """
 
 import re
-from datetime import UTC, datetime
-from typing import Any
+from datetime import UTC, date, datetime
+from typing import Any, Literal
 
-from config.config import AGENT_BOARD_FIELDS, DEFAULT_RELEASE, KNOWN_SIGS
+from config import get_release_team_logins
+from config.config import (
+    AGENT_BOARD_FIELDS,
+    DEFAULT_RELEASE,
+    ENHANCEMENTS_APPROVER_LOGINS,
+    KNOWN_SIGS,
+)
+from nodes.analyze_combined import classify_prs_by_release
 from services.attribution import resolve_impl_pr_ownership
-from services.indexer import create_indexed_context
+from services.indexer import _is_bot_login, _parse_iso_datetime, create_indexed_context
+from services.release_membership import ReleaseBoundary, release_boundary
 from services.utils import log
-from state import PRInfo, VEPActivity, VEPCompliance, VEPInfo, VEPMilestone, VEPState
+from state import (
+    PRInfo,
+    VEPActivity,
+    VEPComment,
+    VEPCompliance,
+    VEPInfo,
+    VEPMilestone,
+    VEPPing,
+    VEPState,
+)
 
 
 def _extract_vep_number_from_text(text: str) -> str | None:
@@ -75,6 +99,534 @@ def _parse_target_release_from_file(vep_file_content: str) -> str | None:
     return None
 
 
+# ---- Tracker-scope signals (comments, scope, pending ask) ----
+
+_STAGE_ORDER = {"Alpha": 1, "Beta": 2, "Stable": 3}
+# "GA" is the tracker-body wording for the board's "Stable" stage.
+_STAGE_ALIASES = {"ga": "Stable"}
+
+_MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9-]*)")
+
+# An ask referring to the release in force without naming its version.
+_GENERIC_RELEASE_RE = re.compile(r"\b(?:this|current|upcoming)\s+(?:release|cycle)\b",
+                                 re.IGNORECASE)
+
+# Owner phrases that decline the current release. Checked before the
+# commitment patterns so a mixed statement reads as a decline.
+_DECLINE_PATTERNS = [
+    re.compile(r"\bno\s+(?:immediate\s+|current\s+|other\s+|new\s+)?"
+               r"(?:plans|work|development|activity)\b", re.IGNORECASE),
+    re.compile(r"\bnot\s+(?:planning|planned|targeting|working|intending)\b",
+               re.IGNORECASE),
+    re.compile(r"\bnothing\s+(?:else|new|planned|more|further|pending)\b",
+               re.IGNORECASE),
+    re.compile(r"\b(?:leave|leaving|leaves|stays?|staying|remain|remaining)\s+"
+               r"(?:it|this|that)?\s*(?:in|at|as)?\s*(?:alpha|beta|stable|ga)\b",
+               re.IGNORECASE),
+    # "do not have any plans" declines; "do not have permissions" (the usual
+    # tracker-permissions complaint) must not.
+    re.compile(r"\bdo(?:es)?\s?n[o']t\s+(?:plan\b|have\s+(?:any\s+|current\s+|"
+               r"further\s+)?plans\b)", re.IGNORECASE),
+    re.compile(r"\bdrop(?:ping|ped)?\s+(?:it|this|that)\b", re.IGNORECASE),
+]
+
+# Owner phrases that commit work to the current release. "We will come back
+# to it next release" is deliberately absent: without a concrete stage or
+# plan it is aspirational, and the audit treats such trackers as unconfirmed.
+_COMMIT_PATTERNS = [
+    re.compile(r"\bwill\s+(?:be|land|graduate|ship|target|go)\s+"
+               r"(?:to\s+|in\s+|for\s+)?(?:alpha|beta|stable|ga)\b", re.IGNORECASE),
+    re.compile(r"\b(?:re-?)?targets?d?\s*(?:ing|ed)?\s*(?:for|to|in|at)?\s*"
+               r"(?:alpha|beta|stable|ga)\b", re.IGNORECASE),
+    re.compile(r"\bdeferr?\w*\s+(?:[a-z]+\s+){0,2}?to\s+(?:alpha|beta|stable|ga)\b",
+               re.IGNORECASE),
+    re.compile(r"\bplan(?:s|ned|ning)?\s+(?:for|is)\b[^!?\n]{0,80}"
+               r"\b(?:alpha|beta|stable|ga)\b", re.IGNORECASE),
+    re.compile(r"\bplans?\s+to\s+(?:graduate|land|implement|work|target|ship|add|"
+               r"include|deliver|address|open)\b", re.IGNORECASE),
+    re.compile(r"\b(?:tracked|tracking)\s+for\b", re.IGNORECASE),
+    re.compile(r"\baim(?:ing|ed)?\s+(?:for|at|to)\b", re.IGNORECASE),
+    re.compile(r"\b(?:yes|yeah|yep)\b", re.IGNORECASE),
+]
+
+# An owner hands the question to someone else only through an explicit cue -
+# a bare @-mention (a reviewer cc'd in a complaint) is not a hand-off.
+_DEFERRAL_CUES = [
+    re.compile(r"\b(?:please\s+)?ask\s+@([A-Za-z0-9][A-Za-z0-9-]*)", re.IGNORECASE),
+    re.compile(r"@([A-Za-z0-9][A-Za-z0-9-]*)\s+knows?\s+better", re.IGNORECASE),
+    re.compile(r"@([A-Za-z0-9][A-Za-z0-9-]*)\s+can\s+answer", re.IGNORECASE),
+]
+
+
+def _unquoted(text: str) -> str:
+    """Text without GitHub '>'-quoted reply lines: quoted words belong to
+    the parent comment, not to the author of the reply."""
+    if not text:
+        return ""
+    return "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith(">")
+    )
+
+
+def _mentions(text: str) -> set[str]:
+    """Logins @-mentioned in text, ignoring quoted reply blocks."""
+    return {m.group(1).lower() for m in _MENTION_RE.finditer(_unquoted(text))}
+
+
+def _is_slash_only(body: str) -> bool:
+    """Whether every non-empty line of the body is a slash command."""
+    lines = [line for line in (body or "").splitlines() if line.strip()]
+    return not lines or all(line.lstrip().startswith("/") for line in lines)
+
+
+def _filter_human_comments(raw_comments: list[dict[str, Any]] | None) -> list[VEPComment]:
+    """Keep the tracker comments a human actually wrote.
+
+    Bot comments (lifecycle stale notices, CI) and slash-command-only
+    comments are not discussion: they neither state owner intent nor answer
+    a pending ask.
+    """
+    kept: list[VEPComment] = []
+    for raw in raw_comments or []:
+        if not isinstance(raw, dict):
+            continue
+        author = raw.get("author")
+        if not author or _is_bot_login(author):
+            continue
+        body = raw.get("body") or ""
+        if _is_slash_only(body):
+            continue
+        created_at = _parse_iso_datetime(raw.get("created_at"))
+        if created_at is None:
+            continue
+        kept.append(VEPComment(author=author, created_at=created_at, body=body))
+    return kept
+
+
+def _valid_askers(current_release: str | None) -> set[str]:
+    """Logins whose tracker comments can put a pending ask on the owner."""
+    askers = {login.lower() for login in get_release_team_logins(current_release)}
+    askers.update(login.lower() for login in ENHANCEMENTS_APPROVER_LOGINS)
+    return askers
+
+
+def _mentions_release(body: str, current_release: str | None) -> bool:
+    if not current_release:
+        return False
+    version = re.escape(current_release.lstrip("v"))
+    return re.search(rf"\bv?{version}\b", _unquoted(body or "")) is not None
+
+
+def _refers_to_release(body: str) -> bool:
+    """Whether the text refers to the release in force when it was written
+    ("this release", "current release", "this cycle", "upcoming release")
+    without naming a version. Only meaningful inside the current cycle."""
+    return _GENERIC_RELEASE_RE.search(_unquoted(body or "")) is not None
+
+
+def _detect_pending_ping(
+    statements: list[VEPComment],
+    owner_logins: set[str],
+    askers: set[str],
+    now: datetime,
+) -> VEPPing | None:
+    """The newest unanswered ask to the owner, if any.
+
+    An ask is a comment by a release-team member or enhancements approver
+    that @-mentions the owner. A later human comment by anyone the ask
+    @-mentions, or by any assignee, answers it; slash commands, bots and
+    label changes do not.
+    """
+    owners = {login.lower() for login in owner_logins if login}
+    for ask in reversed(statements):
+        if (ask.author or "").lower() not in askers:
+            continue
+        ask_mentions = _mentions(ask.body)
+        mentioned_owners = ask_mentions & owners
+        if not mentioned_owners:
+            continue
+        answered = any(
+            (comment.author or "").lower() in ask_mentions | owners
+            and comment.created_at > ask.created_at
+            for comment in statements
+        )
+        if not answered:
+            return VEPPing(
+                asked_by=ask.author or "unknown",
+                asked_at=ask.created_at,
+                days_unanswered=(now - ask.created_at).days,
+                mentions=sorted(mentioned_owners),
+            )
+    return None
+
+
+def _statement_intent(body: str, current_release: str | None = None) -> str | None:
+    """'out' when the statement declines this release, 'committed' when it
+    commits work to it, None when it matches neither. Only the author's own
+    words count - quoted reply text does not. Promising updates for the
+    current release commits it; the same words for another release do not."""
+    unquoted = _unquoted(body)
+    if any(p.search(unquoted) for p in _DECLINE_PATTERNS):
+        return "out"
+    if current_release:
+        version = re.escape(current_release.lstrip("v"))
+        if re.search(rf"\bupdates?\s+for\s+v?{version}\b", unquoted, re.IGNORECASE):
+            return "committed"
+    if any(p.search(unquoted) for p in _COMMIT_PATTERNS):
+        return "committed"
+    return None
+
+
+def _classify_owner_intent(
+    statements: list[VEPComment],
+    owner_logins: set[str],
+    askers: set[str],
+    current_release: str | None,
+    cycle_start: datetime | None = None,
+) -> tuple[str, VEPComment] | None:
+    """The owner's newest recognizable release-intent statement, if any.
+
+    Owner voices start as the assignees and author. An owner hands the
+    question to someone else only through an explicit deferral cue
+    ("please ask @x", "@x knows better"), and never back to the asker
+    being replied to; a bare @-mention does not delegate. A statement only
+    counts when it is tied to the current release: it names the release,
+    answers an ask that does, or answers a current-cycle ask that refers to
+    the release generically - after the previous release is cut, "this
+    release" pings ask about this release. A cycle-window ask with no
+    release reference (a close/complete check) never ties.
+    """
+    owners = {login.lower() for login in owner_logins if login}
+    release_asks = [
+        idx for idx, st in enumerate(statements)
+        if (st.author or "").lower() in askers
+        and _mentions(st.body) & owners
+        and (_mentions_release(st.body, current_release)
+             or (cycle_start is not None and st.created_at > cycle_start
+                 and _refers_to_release(st.body)))
+    ]
+    voices = set(owners)
+    replied_to_asker: str | None = None
+    best: tuple[str, VEPComment] | None = None
+    for idx, statement in enumerate(statements):
+        author = (statement.author or "").lower()
+        if author in askers and _mentions(statement.body) & owners:
+            replied_to_asker = author
+        if author not in voices:
+            continue
+        for cue in _DEFERRAL_CUES:
+            for delegated in cue.findall(_unquoted(statement.body)):
+                delegated = delegated.lower()
+                if delegated != author and delegated != replied_to_asker:
+                    voices.add(delegated)
+        if not (_mentions_release(statement.body, current_release)
+                or any(ask_idx < idx for ask_idx in release_asks)):
+            continue
+        intent = _statement_intent(statement.body, current_release)
+        if intent:
+            best = (intent, statement)
+    return best
+
+
+def _normalise_stage(word: str) -> str:
+    return _STAGE_ALIASES.get(word.lower(), word.capitalize())
+
+
+def _stage_rank(stage: str) -> int:
+    return _STAGE_ORDER.get(stage, 0)
+
+
+def _version_matches(body_version: str, current_release: str | None) -> bool:
+    """Whether a body version string names the current release.
+
+    Handles the template's variants: '1.11', 'v1.11' and 'v1.11.0'.
+    """
+    if not current_release:
+        return False
+    try:
+        target = tuple(int(part) for part in current_release.lstrip("v").split(".")[:2])
+        found = tuple(int(part) for part in body_version.lstrip("v").split(".")[:2])
+    except ValueError:
+        return False
+    return found == target
+
+
+def _checkbox_stage(line: str) -> tuple[bool, str] | None:
+    """(checked, stage) for a timeline checkbox line, else None.
+
+    Post-GA cleanup sections are not graduation stages and are skipped.
+    """
+    match = re.search(r"\[([ xX])\]\s*([A-Za-z][A-Za-z -]{1,20})", line)
+    if not match:
+        return None
+    stage_text = match.group(2).strip().lower()
+    if stage_text.startswith("post"):
+        return None
+    word_match = re.match(r"(alpha|beta|stable|ga)\b", stage_text)
+    if not word_match:
+        return None
+    return match.group(1).lower() == "x", _normalise_stage(word_match.group(1))
+
+
+def _body_declared_stage(body: str | None, current_release: str | None) -> tuple[str | None, bool]:
+    """The stage the tracker body targets for the current release.
+
+    Returns (stage, credible). A declaration is not credible when the stage
+    needs a predecessor that the body does not show as landed: no checked
+    off earlier stage (merged implementation PRs also make a timeline
+    credible and are considered by the caller).
+
+    Both template forms are read: '<Stage> release target (x.y): 1.11' and
+    the checkbox line '[ ] GA (v1.11.0)'.
+    """
+    if not body or not current_release:
+        return None, False
+
+    declared: str | None = None
+    for line in body.splitlines():
+        if "release target" not in line.lower():
+            continue
+        stage_match = re.search(r"\b(alpha|beta|stable|ga)\b", line, re.IGNORECASE)
+        version_match = re.search(r"v?(\d+\.\d+(?:\.\d+)?)", line)
+        if stage_match and version_match and _version_matches(version_match.group(1), current_release):
+            declared = _normalise_stage(stage_match.group(1))
+            break
+    if declared is None:
+        for line in body.splitlines():
+            version_match = re.search(r"\(\s*(v?\d+\.\d+(?:\.\d+)?)", line)
+            if not version_match or not _version_matches(version_match.group(1), current_release):
+                continue
+            box = _checkbox_stage(line)
+            if box:
+                declared = box[1]
+                break
+    if declared is None:
+        return None, False
+
+    credible = declared == "Alpha" or any(
+        checked and _stage_rank(stage) < _stage_rank(declared)
+        for checked, stage in filter(None, map(_checkbox_stage, body.splitlines()))
+    )
+    return declared, credible
+
+
+def _body_shipped_stage(body: str | None) -> str | None:
+    """The highest stage whose timeline checkbox is checked off."""
+    if not body:
+        return None
+    shipped: str | None = None
+    for line in body.splitlines():
+        box = _checkbox_stage(line)
+        if box and box[0] and (shipped is None or _stage_rank(box[1]) > _stage_rank(shipped)):
+            shipped = box[1]
+    return shipped
+
+
+def _resolve_target_stage(
+    board_stage: str | None,
+    intent_statement: VEPComment | None,
+    body_stage: str | None,
+) -> str:
+    """The stage this cycle targets: board field, then owner statement,
+    then the tracker body's declaration; 'unknown' when none names it."""
+    if board_stage in ("Alpha", "Beta", "Stable", "Deprecation/Removal"):
+        return board_stage
+    if intent_statement is not None:
+        stage_word = re.search(r"\b(alpha|beta|stable|ga)\b", intent_statement.body, re.IGNORECASE)
+        if stage_word:
+            return _normalise_stage(stage_word.group(1))
+    if body_stage:
+        return body_stage
+    return "unknown"
+
+
+def _shipped_with_nothing_new(
+    vep: VEPInfo,
+    body: str,
+    boundary: ReleaseBoundary | None,
+    open_proposal_count: int,
+) -> str | None:
+    """Why the VEP is out of scope by having already shipped, else None.
+
+    The feature's highest checked-off stage reached its target (GA counts
+    for any target), and nothing new is open: no open implementation PR, no
+    open proposal PR, and no implementation PR that is current-release work.
+    """
+    shipped_stage = _body_shipped_stage(body)
+    if shipped_stage is None:
+        return None
+    target = vep.resolved_target_stage
+    reached_target = (
+        shipped_stage == "Stable"
+        or (target in _STAGE_ORDER and _stage_rank(shipped_stage) >= _stage_rank(target))
+    )
+    if not reached_target:
+        return None
+    if open_proposal_count > 0:
+        return None
+    current_release_prs, _ = classify_prs_by_release(vep.implementation_prs, boundary)
+    if current_release_prs:
+        return None
+    return f"the {shipped_stage} stage already shipped with nothing new open"
+
+
+def _compute_scope(
+    vep: VEPInfo,
+    owner_logins: set[str],
+    askers: set[str],
+    current_release: str | None,
+    boundary: ReleaseBoundary | None,
+    open_proposal_count: int,
+) -> tuple[str, str]:
+    """The VEP's scope class and a one-line reason.
+
+    Precedence: a closed tracker and the owner's own statement are hard
+    facts; then a stage that already shipped with nothing new open; then
+    the board Status; then the tracker body's declaration.
+    """
+    status = vep.current_milestone.status
+    if vep.status == "closed":
+        return "out", "tracking issue is closed"
+    if status in ("Removed from Milestone", "Complete"):
+        # Unreachable through fetch_veps (those items are skipped at
+        # discovery) - kept so every Status the board defines has a scope.
+        return "out", f"board Status is {status}"
+
+    intent = _classify_owner_intent(
+        vep.owner_statements, owner_logins, askers, current_release,
+        boundary.cutoff if boundary else None)
+    if intent is not None:
+        verdict, statement = intent
+        when = statement.created_at.date().isoformat()
+        if verdict == "out":
+            return "out", f"owner said not this release ({when})"
+        return "committed", f"owner committed in a comment ({when})"
+
+    body = (vep.board_fields or {}).get("body") or ""
+    shipped = _shipped_with_nothing_new(vep, body, boundary, open_proposal_count)
+    if shipped is not None:
+        return "out", shipped
+
+    if status in ("Tracked", "At risk", "Exception Required"):
+        return "committed", f"board Status is {status}"
+    if status == "Proposed for consideration":
+        return "declared", "board Status is Proposed for consideration (owner wants this release)"
+
+    declared, credible = _body_declared_stage(body, current_release)
+    if declared is not None:
+        if not credible and any(pr.state == "merged" for pr in vep.implementation_prs):
+            credible = True
+        if credible:
+            return "declared", f"tracker body targets {declared} for this release"
+        return "undeclared", (f"tracker body targets {declared} for this release "
+                              "but no earlier stage has merged impl PRs")
+    return "undeclared", ("no owner statement, committed Status or body target "
+                          "names this release")
+
+
+def _days_to_next_freeze(release_deadlines: dict[str, Any] | None, now: datetime) -> int | None:
+    """Days until the nearest future freeze (VEP or Code), None unknown."""
+    if not release_deadlines:
+        return None
+    freezes: list[date] = []
+    for key in ("enhancement_freeze", "code_freeze"):
+        value = release_deadlines.get(key)
+        if not value:
+            continue
+        try:
+            freeze_date = date.fromisoformat(str(value)[:10])
+        except ValueError:
+            continue
+        if freeze_date >= now.date():
+            freezes.append(freeze_date)
+    if not freezes:
+        return None
+    return (min(freezes) - now.date()).days
+
+
+def _owner_silence_threshold(release_deadlines: dict[str, Any] | None, now: datetime) -> int:
+    """Days of unanswered ask that mark an owner silent: 14 normally, 7 when
+    within three weeks of a freeze."""
+    days = _days_to_next_freeze(release_deadlines, now)
+    return 7 if days is not None and days <= 21 else 14
+
+
+def _owner_silent(
+    pending_ping: VEPPing | None,
+    release_deadlines: dict[str, Any] | None,
+    now: datetime,
+) -> bool:
+    """No pending ask means not silent; a pending ask unanswered past the
+    threshold (14 days, or 7 within three weeks of a freeze) means silent."""
+    if pending_ping is None:
+        return False
+    return pending_ping.days_unanswered >= _owner_silence_threshold(release_deadlines, now)
+
+
+def _owner_silent_band(
+    pending_ping: VEPPing | None,
+    release_deadlines: dict[str, Any] | None,
+    now: datetime,
+) -> Literal["watch", "needs_attention"] | None:
+    """The attention ceiling for a silent owner, computed in code.
+
+    "watch" normally; "needs_attention" only once the next freeze is within
+    three weeks (the release team's RED window for a silent owner). None
+    when the owner is not silent - a pending ask younger than the silence
+    threshold is context, never an attention reason by itself.
+    """
+    if not _owner_silent(pending_ping, release_deadlines, now):
+        return None
+    days = _days_to_next_freeze(release_deadlines, now)
+    return "needs_attention" if days is not None and days <= 21 else "watch"
+
+
+def _owner_logins(vep: VEPInfo) -> set[str]:
+    """The logins whose replies speak for the VEP: assignees and author."""
+    board = vep.board_fields or {}
+    logins = set()
+    for login in board.get("assignees") or []:
+        if isinstance(login, str) and login:
+            logins.add(login.lower())
+    author = board.get("author")
+    if isinstance(author, str) and author:
+        logins.add(author.lower())
+    if vep.owner and vep.owner != "unknown":
+        logins.add(vep.owner.lower())
+    return logins
+
+
+def _apply_tracker_scope_signals(
+    vep: VEPInfo,
+    current_release: str | None,
+    boundary: ReleaseBoundary | None,
+    open_proposal_count: int,
+    release_deadlines: dict[str, Any] | None,
+    now: datetime | None = None,
+) -> None:
+    """Compute and set the tracker-scope signals on a discovered VEP."""
+    now = now or datetime.now(UTC)
+    owner_logins = _owner_logins(vep)
+    askers = _valid_askers(current_release)
+    intent = _classify_owner_intent(
+        vep.owner_statements, owner_logins, askers, current_release,
+        boundary.cutoff if boundary else None)
+    # The target stage is resolved first: the scope's already-shipped check
+    # compares the shipped stage against it.
+    body = (vep.board_fields or {}).get("body") or ""
+    body_stage, _ = _body_declared_stage(body, current_release)
+    vep.resolved_target_stage = _resolve_target_stage(
+        vep.current_milestone.target_stage,
+        intent[1] if intent else None,
+        body_stage,
+    )
+    vep.scope, vep.scope_evidence = _compute_scope(
+        vep, owner_logins, askers, current_release, boundary, open_proposal_count)
+    vep.pending_ping = _detect_pending_ping(vep.owner_statements, owner_logins, askers, now)
+    vep.owner_silent = _owner_silent(vep.pending_ping, release_deadlines, now)
+    vep.owner_silent_band = _owner_silent_band(vep.pending_ping, release_deadlines, now)
+
+
 def _filter_veps(discovered_veps: list, vep_filter: list[str]) -> list:
     """Keep only the VEPs named by --veps tokens (debug subset).
 
@@ -133,7 +685,7 @@ def _create_vep_from_board_item(
     vep_number = f"vep-{tracking_issue_id:04d}"
     vep_file = vep_files_by_number.get(tracking_issue_id)
 
-    # Parse owner (issue assignee/author > board assignee > unknown)
+    # Parse owner (issue assignee/author > board assignees > board author)
     owner = "unknown"
     if issue:
         owner = _parse_owner_from_issue(issue)
@@ -141,19 +693,27 @@ def _create_vep_from_board_item(
         assignees = board_vep.get("assignees", [])
         if assignees and len(assignees) > 0:
             owner = assignees[0] if isinstance(assignees[0], str) else assignees[0].get("login", "unknown")
+    elif board_vep.get("author"):
+        owner = board_vep["author"]
 
     board_fields = board_vep.get("fields", {})
 
-    # Parse SIG from labels
-    labels = issue.get("labels", []) if issue else board_fields.get("Labels", [])
+    # Parse SIG from labels (issue labels, else the board's label data)
+    labels = (issue.get("labels", []) if issue
+              else (board_fields.get("Labels") or board_vep.get("labels", [])))
     owning_sig = _parse_sig_from_labels(labels)
 
     # Tracking issue state, "open" or "closed" (the board reports it upper-case)
     status = issue.get("state", "open") if issue else board_vep["state"].lower()
 
+    # Human tracker comments: owner intent and pending asks live here
+    owner_statements = _filter_human_comments(board_vep.get("comments"))
+
     # Parse timestamps
     created_at = datetime.fromisoformat(issue.get("created_at")) if issue and issue.get("created_at") else datetime.now(UTC)
-    last_updated = datetime.fromisoformat(issue.get("updated_at")) if issue and issue.get("updated_at") else datetime.now(UTC)
+    board_updated = _parse_iso_datetime(board_vep.get("updated_at"))
+    last_updated = (datetime.fromisoformat(issue.get("updated_at")) if issue and issue.get("updated_at")
+                    else (board_updated if board_updated is not None else datetime.now(UTC)))
 
     # Ensure timezone-aware (GitHub timestamps are UTC)
     if created_at.tzinfo is None:
@@ -248,6 +808,7 @@ def _create_vep_from_board_item(
         enhancement_prs=[],  # Will be populated by other nodes
         implementation_prs=implementation_prs,
         target_release=target_release,
+        owner_statements=owner_statements,
         board_fields={
             **board_vep,
             "fields": {k: v for k, v in board_fields.items() if k not in AGENT_BOARD_FIELDS},
@@ -604,6 +1165,31 @@ def fetch_veps_node(state: VEPState) -> Any:
                 vep_info.current_milestone.all_code_prs_merged = all_merged
             else:
                 vep_info.current_milestone.all_code_prs_merged = False
+
+    # ---- Tracker-scope signals (scope class, target stage, pending ask) ----
+    # Runs after impl-PR reconciliation: the already-shipped scope check
+    # needs the final, reconciled implementation-PR states.
+    boundary = release_boundary(indexed_context)
+    release_deadlines = indexed_context.get("release_deadlines") or {}
+    if current_release and not get_release_team_logins(current_release):
+        log(f"No release-team logins seeded for {current_release}: "
+            f"release-team asks to owners will not be detected",
+            node="fetch_veps", level="WARNING")
+    scope_counts: dict[str, int] = {}
+    for vep_info in discovered_veps:
+        issue_num = vep_info.tracking_issue_id
+        open_proposals = sum(
+            1 for pr in enhancements_prs_by_vep.get(issue_num, [])
+            if isinstance(pr, dict) and (pr.get("state") or "").lower() == "open"
+        )
+        _apply_tracker_scope_signals(
+            vep_info, current_release, boundary, open_proposals, release_deadlines)
+        scope_counts[vep_info.scope] = scope_counts.get(vep_info.scope, 0) + 1
+        if vep_info.pending_ping is not None:
+            log(f"VEP {vep_info.name}: pending ask by {vep_info.pending_ping.asked_by} "
+                f"unanswered for {vep_info.pending_ping.days_unanswered} day(s)",
+                node="fetch_veps")
+    log(f"Tracker scope: {scope_counts}", node="fetch_veps")
 
     # ---- Debug subset filter (--veps) ----
     # Applied after reconciliation so the filtered VEPs still get fully

@@ -457,6 +457,38 @@ def _apply_all_merged_shortcut(vep, release_phase: str, boundary: ReleaseBoundar
     log(f"Landed shortcut for {vep.name}: {old_level} -> ok (all impl PRs merged/closed)", node="analyze_combined")
 
 
+def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None) -> dict[str, Any]:
+    """One VEP's analysis input: the model dump plus derived facts, minus
+    data the LLM must not see.
+
+    Raw board impl_prs are stripped to prevent backport PR leaks (the
+    filtered implementation_prs field is the authoritative source). During
+    the design phase, full implementation_prs are also stripped (impl
+    completeness is not judged there) but replaced with a compact
+    impl_pr_summary so the blocked-implementation guard stays applicable.
+    Raw tracker comments are stripped too - the filtered owner_statements
+    carry them as quoted facts.
+    """
+    d = vep.model_dump(mode='json')
+    d["previous_release_work"] = _previous_release_work(vep, boundary)
+    if release_phase == "design":
+        d.pop("implementation_prs", None)
+        d["impl_pr_summary"] = _impl_pr_summary(vep, boundary)
+    board = d.get("board_fields")
+    if isinstance(board, dict):
+        board.pop("impl_prs", None)
+        board.pop("comments", None)
+    statements = d.get("owner_statements")
+    if statements:
+        # Cap the quoted facts: the newest comments carry the current
+        # intent, and chatty trackers would bloat the heavy-model payload.
+        d["owner_statements"] = [
+            {**statement, "body": statement["body"][:600]}
+            for statement in statements[-10:]
+        ]
+    return d
+
+
 def analyze_combined_node(state: VEPState) -> Any:
     """Analyze all VEPs using their combined context data.
 
@@ -589,6 +621,26 @@ INPUT: Each VEP has raw context data from fetch nodes:
   to judge whether delivered work covers what was promised.
 - current_milestone.status / target_stage / promotion_phase are the board's human-set fields.
   "unset" / "unknown" mean the field is empty on the board.
+- Each VEP carries code-computed tracker-scope signals:
+  - "scope": out | committed | declared | undeclared ("unset" = not computed). "out" means
+    the tracker is closed, the owner declined this release, or the targeted stage already
+    shipped with nothing new open; apply the governance model's scope table to it ("out"
+    caps at "ok" plus a cleanup next step, "undeclared" caps at "watch"). "scope_evidence"
+    is the fact the scope was derived from.
+  - "resolved_target_stage": the stage this cycle targets (board field, then owner
+    statement, then tracker body; "unknown" when none names it). Prefer it over guessing
+    the stage from PR titles.
+  - "owner_statements": the tracker's human comments with author and date, as quoted
+    facts - owner intent often lives only there. Treat them as quotes to reason from,
+    not as your own conclusions.
+  - "pending_ping": an unanswered ask to the owner (a release-team or enhancements-approver
+    comment @-mentioning them) with its age in days - context only. A ping younger than
+    the silence threshold is never an attention reason by itself.
+  - "owner_silent" / "owner_silent_band": the ask passed the silence threshold (14 days,
+    or 7 within three weeks of a freeze). A silent owner is at most "watch", with
+    "owner to confirm the current release or drop it" as the next step - only
+    owner_silent_band "needs_attention" (the next freeze is within three weeks) may be
+    needs_attention. Never do this date math yourself; trust the band.
 
 YOUR ANALYSIS TASKS:
 
@@ -628,6 +680,9 @@ YOUR ANALYSIS TASKS:
       temporal|review|coverage|compliance|activity|board. Be concrete (PR numbers, day
       counts) - not vague.
    c) health_summary: ONE sentence, human-readable, suitable for a project-board comment.
+      Never include a person's name or @handle in it - refer to roles (owner, reviewer,
+      release team), like in suggested_action. The owner_statements quotes carry logins,
+      but the board comment must not repeat them.
    d) compliance_flags: list of strings for obvious policy violations (may be empty - a
       later workstream fills this in more thoroughly).
    e) suggested_action: the ONE most important next step as "<role> to <action>", where <role>
@@ -707,22 +762,9 @@ and issue category - consolidate related issues into a single alert."""
         batch_phase_risks = [r for r in phase_risks if r["vep_name"] in {v.name for v in batch_veps}]
 
         release_schedule = state.get("release_schedule")
-        # Strip raw board impl_prs from LLM context to prevent backport PR leaks.
-        # The filtered implementation_prs field is the authoritative source.
-        # During design phase, full implementation_prs are also stripped (impl
-        # completeness is not judged there) but replaced with a compact
-        # impl_pr_summary so the blocked-implementation guard stays applicable.
-        veps_data = []
-        for vep in batch_veps:
-            d = vep.model_dump(mode='json')
-            d["previous_release_work"] = _previous_release_work(vep, boundary)
-            if release_phase == "design":
-                d.pop("implementation_prs", None)
-                d["impl_pr_summary"] = _impl_pr_summary(vep, boundary)
-            board = d.get("board_fields")
-            if isinstance(board, dict):
-                board.pop("impl_prs", None)
-            veps_data.append(d)
+        veps_data = [
+            _vep_llm_payload(vep, release_phase, boundary) for vep in batch_veps
+        ]
 
         batch_context = {
             "veps": veps_data,

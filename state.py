@@ -75,6 +75,32 @@ class VEPActivity(BaseModel):
     days_since_update: int  # Days since last activity
     review_lag_days: int | None = None  # Days since last review (None if no reviews)
 
+class VEPComment(BaseModel):
+    """A human comment on a VEP tracking issue.
+
+    Owner intent (committing to or declining a release, naming a target
+    stage) often lives only in these comments, so they are kept as quoted
+    facts for the analysis. Bots and slash-command-only comments are
+    filtered out before they get here.
+    """
+    author: str | None  # Login of the commenter; None for deleted accounts
+    created_at: datetime
+    body: str
+
+class VEPPing(BaseModel):
+    """A pending ask to the VEP owner on the tracking issue.
+
+    A comment by a release-team member or enhancements approver that
+    @-mentions the owner (an assignee or the issue author), with no later
+    human comment by anyone the ask mentions or any assignee. Slash
+    commands, bot comments and label changes do not answer it. Proposal-PR
+    authors are not matched yet: the PR index carries no author field.
+    """
+    asked_by: str  # Login of the asker
+    asked_at: datetime
+    days_unanswered: int
+    mentions: list[str] = []  # Owner logins the ask @-mentions
+
 class PRInfo(BaseModel):
     """Structured PR information with core fields we monitor.
     
@@ -179,6 +205,21 @@ class VEPInfo(BaseModel):
 
     # Raw context data fetched by monitoring nodes (NOT analyzed - just raw data)
     context: VEPContext = Field(default_factory=VEPContext)
+
+    # Tracker-scope signals, computed in code at discovery time (owner
+    # statement beats board Status beats tracker body). "unset" scope /
+    # None target stage mean the signals were not computed (e.g. a VEP
+    # restored from an older state cache).
+    scope: Literal['out', 'committed', 'declared', 'undeclared', 'unset'] = 'unset'
+    scope_evidence: str | None = None  # Why the scope was derived, one line
+    resolved_target_stage: Literal['Alpha', 'Beta', 'Stable', 'Deprecation/Removal', 'unknown'] | None = None
+    owner_statements: list[VEPComment] = []  # Human comments on the tracking issue
+    pending_ping: VEPPing | None = None  # Unanswered ask to the owner, if any
+    owner_silent: bool = False  # Pending ask unanswered past the silence threshold
+    # Attention ceiling for a silent owner: "needs_attention" only inside the
+    # three-weeks-before-a-freeze window, else "watch". None when not silent.
+    owner_silent_band: Literal['watch', 'needs_attention'] | None = None
+
 
     # Flexible extensions - structure varies, so Dict allows flexibility
     target_release: str | None = None  # Target release version (e.g., "v1.8")

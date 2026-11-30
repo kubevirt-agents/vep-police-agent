@@ -88,10 +88,27 @@ labels on the tracking issue and an outdated board Status never make a VEP
 needs-attention on their own. The scope table caps the verdict before the
 phase playbook applies: when a row matches, its level is the ceiling.
 
+Each VEP arrives with a code-computed `scope`, derived in this precedence:
+the owner's statement in the tracker comments, then the board Status, then
+the tracker body's stage targets.
+
+- OUT: the tracker is closed, the owner said not this release, or the
+  targeted stage already shipped with nothing new open.
+- COMMITTED: Status is Tracked, At risk or Exception Required, or the owner
+  committed in a comment.
+- DECLARED: Status is Proposed for consideration, or the tracker body names
+  the current release for a stage whose predecessor already landed.
+- UNDECLARED: none of the above - no confirmed target for this release.
+
+A pending ask to the owner that has not passed the silence threshold is
+context, not an attention reason. A silent owner (an ask unanswered past the
+threshold) is "watch" at most with a confirm-or-drop next step; "needs
+attention" only inside the three weeks before a freeze.
+
 | Scope | Verdict | Next step |
 |---|---|---|
-| Unconfirmed: Status is empty/unset and the owner has not declared the current release as the target | "watch" (YELLOW) at most | owner to confirm the current release or drop it |
-| Out of scope, even if still on the board: closed, Removed, the owner said not this release, or the targeted stage already shipped | "ok" (GREEN) | release team to remove it from this release's board |
+| UNDECLARED (unconfirmed): no owner statement, committed Status or body target names the current release | "watch" (YELLOW) at most | owner to confirm the current release or drop it |
+| OUT of scope, even if still on the board | "ok" (GREEN) | release team to remove it from this release's board |
 
 ## Policy & compliance checklist
 

@@ -40,13 +40,16 @@ query($orgName: String!, $cursor: String) {
 }
 """
 
-# GraphQL query to fetch all items from a Project V2 board with ALL field types
+# GraphQL query to fetch all items from a Project V2 board with ALL field types.
+# Issue items also carry their labels, assignees, author, updatedAt and the
+# last comments - owner intent for scope decisions lives in those comments.
+# Items page at 25 because the nested comment connection raises the page cost.
 _PROJECT_BOARD_QUERY = """
 query($orgName: String!, $projectNumber: Int!, $cursor: String) {
   organization(login: $orgName) {
     projectV2(number: $projectNumber) {
       title
-      items(first: 100, after: $cursor) {
+      items(first: 25, after: $cursor) {
         nodes {
           id
           content {
@@ -57,6 +60,29 @@ query($orgName: String!, $projectNumber: Int!, $cursor: String) {
               url
               state
               body
+              updatedAt
+              author {
+                login
+              }
+              assignees(first: 10) {
+                nodes {
+                  login
+                }
+              }
+              labels(first: 20) {
+                nodes {
+                  name
+                }
+              }
+              comments(last: 30) {
+                nodes {
+                  author {
+                    login
+                  }
+                  body
+                  createdAt
+                }
+              }
               repository {
                 nameWithOwner
               }
@@ -735,7 +761,9 @@ def get_project_board_items(
                 if field_name and field_value is not None:
                     fields[field_name] = field_value
 
-            items.append({
+            # Issue-level owner data and comments (absent on PullRequest
+            # items, which the board listing does not consume).
+            item_data = {
                 "item_id": item.get("id"),
                 "number": content.get("number"),
                 "title": content.get("title"),
@@ -745,7 +773,29 @@ def get_project_board_items(
                 "content_type": content_type,
                 "repository": repo,
                 "fields": fields,
-            })
+            }
+            if content_type == "Issue":
+                item_data["author"] = (content.get("author") or {}).get("login")
+                item_data["assignees"] = [
+                    node.get("login") for node in
+                    (content.get("assignees") or {}).get("nodes", []) if node.get("login")
+                ]
+                item_data["labels"] = [
+                    node.get("name") for node in
+                    (content.get("labels") or {}).get("nodes", []) if node.get("name")
+                ]
+                item_data["updated_at"] = content.get("updatedAt")
+                # GraphQL last:N returns the newest N in chronological order.
+                item_data["comments"] = [
+                    {
+                        "author": (node.get("author") or {}).get("login"),
+                        "body": node.get("body") or "",
+                        "created_at": node.get("createdAt"),
+                    }
+                    for node in (content.get("comments") or {}).get("nodes", [])
+                ]
+
+            items.append(item_data)
 
         page_info = data.get("pageInfo", {})
         has_next_page = page_info.get("hasNextPage", False)
@@ -781,7 +831,7 @@ def get_veps_from_project_board(
         if item.get("content_type") == "Issue":
             issue_number = item.get("number")
             if issue_number:
-                veps[issue_number] = {
+                vep = {
                     "item_id": item.get("item_id"),
                     "title": item.get("title"),
                     "url": item.get("url"),
@@ -789,6 +839,10 @@ def get_veps_from_project_board(
                     "body": item.get("body"),
                     "fields": item.get("fields", {}),
                 }
+                for key in ("author", "assignees", "labels", "updated_at", "comments"):
+                    if key in item:
+                        vep[key] = item[key]
+                veps[issue_number] = vep
 
     log(f"Found {len(veps)} VEPs on project board #{project_number}", node="graphql")
     return veps
