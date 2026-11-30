@@ -14,6 +14,8 @@ show after the WS1 fix:
 
 from types import SimpleNamespace
 
+import pytest
+
 from nodes.alert_formatting import build_vep_summary_table
 
 
@@ -281,3 +283,45 @@ def test_no_pr_attributed_to_more_than_one_vep():
         seen += [p["number"] for p in r["impl_prs"]]
         seen += [p["number"] for p in r["proposal_prs"]]
     assert len(seen) == len(set(seen)), f"PR attributed to multiple VEPs: {seen}"
+
+
+@pytest.mark.parametrize("board_key", [int, str], ids=["int-keys", "str-keys"])
+def test_tracker_body_comes_from_the_board_query(board_key):
+    """Impl-PR ownership reads tracker bodies from the board query first: the
+    issue index comes from the flakier MCP search, so a body present only on
+    the board must still attribute, and a differing board body must win over
+    the issue-index body. Board keys arrive as int in memory and as str
+    after a JSON index-cache round-trip - both must work.
+    """
+    context = {
+        "enhancements_prs": [],
+        "prs_index": [_kv_pr(31415, None)],
+        "issues_index": [
+            # Differing body: enumerates 27182 instead of the board's 31415.
+            {"number": 970, "body": f"Impl PRs: {_kv_url(27182)}"},
+            # No issue-index entry for 971 at all (the "No issue found" case).
+        ],
+        "board_veps": {
+            board_key(970): {"body": f"Impl PRs: {_kv_url(31415)}", "fields": {}},
+            board_key(971): {"body": f"Impl PRs: {_kv_url(16180)}", "fields": {}},
+        },
+        "cycle_start_date": "2026-06-24",
+        "release_deadlines": {},
+        "current_release": "v1.10",
+    }
+    veps = [_vep(970, "vep-0970", "VEP 970"), _vep(971, "vep-0971", "VEP 971")]
+
+    # The widen fetcher must only see the board-enumerated 16180. If the
+    # issue-index body were used for 970, 27182 would be widened instead.
+    def fake_fetcher(nums):
+        assert nums == [16180]
+        return {16180: {"state": "open", "merged_at": None, "base_ref": "main"}}
+
+    rows = {r["vep_number"]: r for r in build_vep_summary_table(
+        veps, indexed_context=context, pr_metadata_fetcher=fake_fetcher)}
+
+    # Board body wins over the differing issue-index body.
+    assert 31415 in _numbers(rows[970]["impl_prs"])
+    assert 27182 not in _numbers(rows[970]["impl_prs"])
+    # Board-only body attributes when the issue index has no entry.
+    assert 16180 in _numbers(rows[971]["impl_prs"])
