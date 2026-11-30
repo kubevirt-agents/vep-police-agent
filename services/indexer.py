@@ -20,6 +20,13 @@ from services.utils import log
 # Cache file path (relative to project root)
 CACHE_FILE = Path(__file__).parent.parent / "cache" / "index_cache.json"
 
+# A cache missing any of these keys makes create_indexed_context silently
+# re-index from live GitHub, so callers that must stay offline (frozen replay)
+# reject it upfront.
+INDEX_CACHE_REQUIRED_KEYS = (
+    "release_info", "enhancements_readme", "issues_index", "prs_index", "vep_files_index",
+)
+
 # Bot logins excluded from human-activity staleness / last-comment attribution
 # when grounding reviewer sentiment (see derive_pr_conversation_signals).
 # kubevirt-commenter-bot is the lifecycle bot that applies lifecycle/stale and
@@ -2976,7 +2983,7 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     cached_context = _load_cached_index(CACHE_FILE, cache_max_age_minutes)
     if cached_context is not None:
         # Verify cache has expected structure
-        if all(key in cached_context for key in ["release_info", "enhancements_readme", "issues_index", "prs_index", "vep_files_index"]):
+        if all(key in cached_context for key in INDEX_CACHE_REQUIRED_KEYS):
             # Cache is valid and fresh
             log(f"Using cached indexed context (days_back={cached_context.get('days_back', 'unknown')})", node="indexer")
             return cached_context

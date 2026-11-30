@@ -369,7 +369,16 @@ python3 scripts/replay_analyze.py \
 
 # Optional: replay only some VEPs
 python3 scripts/replay_analyze.py --veps 491,465
+
+# Frozen: replay a fixed state/index pair whatever its age, no live GitHub
+python3 scripts/replay_analyze.py --state-cache cache/state_cache_subset.json \
+  --frozen cache/index_cache.json
 ```
+
+Without `--frozen`, an index cache older than 240 minutes is rebuilt from live
+GitHub. `--frozen [INDEX_CACHE]` (default `cache/index_cache.json`) uses the
+cache at any age, exits if it cannot be loaded, and skips the live state lookup
+for impl PRs a tracker lists but the index lacks (they are dropped).
 
 Prints a per-VEP table (number, urgency, comment) plus wall time per batch,
 writes `{number: {urgency, comment, attention_level, ...}}` to `--out`, and
