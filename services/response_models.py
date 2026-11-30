@@ -42,7 +42,7 @@ class VEPAttention(BaseModel):
     attention_reasons: list[AttentionReason] = Field(default_factory=list)
     health_summary: str  # ONE sentence -> board Agent Comment
     compliance_flags: list[str] = Field(default_factory=list)  # WS6 fills; WS4 defines field
-    suggested_action: str | None = None
+    suggested_action: str | None = None  # "<role> to <action>", the board comment's "Next:" line
     staleness: Staleness = Field(default_factory=Staleness)
     phase: str
 

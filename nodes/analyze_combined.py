@@ -264,7 +264,7 @@ def _prefill_phase_risk_attention(
                     _reason("temporal", f"{days_to_deadline} days to deadline."),
                 ],
                 "health_summary": summary,
-                "suggested_action": "Open implementation PRs for current release." if late else None,
+                "suggested_action": "owner to open implementation PRs for the current release" if late else None,
                 "staleness": staleness,
                 "phase": phase,
             }, deterministic=True)
@@ -300,7 +300,7 @@ def _prefill_phase_risk_attention(
             "attention_level": AttentionLevel.NEEDS_ATTENTION,
             "attention_reasons": reasons,
             "health_summary": summary,
-            "suggested_action": "Ping reviewers immediately; request expedited review.",
+            "suggested_action": "release team to ping the reviewers for an expedited review",
             "staleness": staleness,
             "phase": phase,
         }, deterministic=True)
@@ -343,7 +343,7 @@ def _generic_fallback_attention(
                 "attention_level": level,
                 "attention_reasons": [_reason("coverage", "No proposal PR found.")],
                 "health_summary": "No proposal or implementation PRs found.",
-                "suggested_action": "Create proposal PR before VEP Freeze." if level == AttentionLevel.NEEDS_ATTENTION else None,
+                "suggested_action": "owner to open a proposal PR before VEP Freeze" if level == AttentionLevel.NEEDS_ATTENTION else None,
                 "staleness": staleness,
                 "phase": release_phase,
             }
@@ -354,7 +354,7 @@ def _generic_fallback_attention(
             "attention_level": level,
             "attention_reasons": [_reason("activity", summary)],
             "health_summary": summary,
-            "suggested_action": "Ping proposal reviewers." if level == AttentionLevel.NEEDS_ATTENTION else None,
+            "suggested_action": "release team to ping the proposal reviewers" if level == AttentionLevel.NEEDS_ATTENTION else None,
             "staleness": staleness,
             "phase": release_phase,
         }
@@ -380,7 +380,7 @@ def _generic_fallback_attention(
             "attention_level": level,
             "attention_reasons": [_reason("coverage", summary)],
             "health_summary": summary,
-            "suggested_action": "Review open implementation PRs." if level == AttentionLevel.NEEDS_ATTENTION else None,
+            "suggested_action": "reviewer to review the open implementation PRs" if level == AttentionLevel.NEEDS_ATTENTION else None,
             "staleness": staleness,
             "phase": release_phase,
         }
@@ -390,7 +390,7 @@ def _generic_fallback_attention(
         "attention_level": level,
         "attention_reasons": [_reason("coverage", "No current-release implementation PRs found.")],
         "health_summary": "No implementation PRs found for the current release.",
-        "suggested_action": "Identify and track implementation PRs." if level == AttentionLevel.NEEDS_ATTENTION else None,
+        "suggested_action": "owner to identify and track the implementation PRs" if level == AttentionLevel.NEEDS_ATTENTION else None,
         "staleness": staleness,
         "phase": release_phase,
     }
@@ -446,9 +446,7 @@ def analyze_combined_node(state: VEPState) -> Any:
        - vep.context.activity: last updates, recent events, staleness
        - vep.context.compliance: PR status, labels, template completeness
        - vep.context.exceptions: exception issues, post-freeze activity
-    2. Performs holistic cross-domain reasoning:
-       - Low activity + close deadline = URGENT
-       - Compliance issues + close deadline = CRITICAL
+    2. Performs holistic reasoning anchored to docs/governance-model.md:
        - Post-freeze commits without exception = ALERT
     3. Updates vep.analysis with combined insights and an attention verdict
        (see services.response_models.VEPAttention) - the agent steers
@@ -531,6 +529,9 @@ def analyze_combined_node(state: VEPState) -> Any:
 
     # Build system prompt for comprehensive analysis
     governance_model = _load_governance_model()
+    # The next-step example must name the real release: nothing substitutes a
+    # placeholder token, so it would reach the LLM and the board verbatim.
+    current_release = state.get("current_release") or "the current release"
     system_prompt = f"""You are a VEP governance analyst. Your job is to decide, for each VEP,
 whether a maintainer needs to look at it NOW - and if so, why, and what to do about it.
 This is an ATTENTION-STEERING task, NOT a merge-probability prediction. Judge everything
@@ -581,7 +582,6 @@ YOUR ANALYSIS TASKS:
 
 3. COMPLIANCE CHECK:
    - Flag missing approvals (implementation PR carries no lgtm or approved label)
-   - Check for missing SIG labels
    - Identify incomplete template sections
    - Note implementation PR status
 
@@ -590,13 +590,7 @@ YOUR ANALYSIS TASKS:
    - Check exception request status
    - Validate exception justification if present
 
-5. CROSS-DOMAIN REASONING (CRITICAL):
-   - Low activity + close deadline = URGENT priority
-   - Compliance issues + close deadline = CRITICAL priority
-   - Post-freeze work + no exception = BLOCKER
-   - Multiple issues on same VEP = escalate priority
-
-6. ATTENTION ASSESSMENT (FOR EVERY VEP):
+5. ATTENTION ASSESSMENT (FOR EVERY VEP):
    You MUST generate an `attention` object for EVERY VEP, not just flagged ones.
    Skip VEPs marked with "_deterministic_attention" in their analysis - those are pre-assessed.
 
@@ -614,29 +608,33 @@ YOUR ANALYSIS TASKS:
    c) health_summary: ONE sentence, human-readable, suitable for a project-board comment.
    d) compliance_flags: list of strings for obvious policy violations (may be empty - a
       later workstream fills this in more thoroughly).
-   e) suggested_action: ONE concrete next step, or null if attention_level is "ok".
+   e) suggested_action: the ONE most important next step as "<role> to <action>", where <role>
+      is exactly one of: author, reviewer, approver, owner, release team - never a name or
+      @handle. Examples: "reviewer to re-review the proposal PR after the latest push",
+      "owner to confirm {current_release} or drop it". The board shows it as
+      "Next: <role> to <action>." Null only when nobody needs to act.
    f) staleness: {{"days_since_human_activity": int|null, "is_stale": bool, "stale_reason": str|null}} -
       derive days_since_human_activity from the freshest PR `conversation.days_since_last_human_activity`
       (fall back to context.activity.days_since_update if no conversation data). is_stale = true if
       that exceeds ~7 days during active phases.
    g) phase: echo the current release phase string.
 
-   This `attention` object becomes this VEP's entry in the top-level `analyses` list (see task 7).
+   This `attention` object becomes this VEP's entry in the top-level `analyses` list (see task 6).
 
-7. OUTPUT FOR EACH VEP:
+6. OUTPUT FOR EACH VEP:
    Add ONE entry to the top-level `analyses` list per VEP (skip VEPs with
    "_deterministic_attention" set - those are pre-assessed and must NOT be included):
    - tracking_issue_id: the VEP's tracking_issue_id (GitHub issue number)
-   - attention: the object built in task 6
+   - attention: the object built in task 5
    Do NOT echo back the full VEP object - only tracking_issue_id + attention.
 
-8. GENERAL INSIGHTS (release-wide):
+7. GENERAL INSIGHTS (release-wide):
    Return a list of strings covering:
    - Overall release health ("5 of 20 VEPs need attention")
    - Cross-VEP patterns ("Network SIG VEPs are behind")
    - Release-wide recommendations
 
-9. SHEETS UPDATE DECISION:
+8. SHEETS UPDATE DECISION:
    Set sheets_need_update=True if:
    - Any VEP has attention_level "needs_attention"
    - Significant status changes detected
@@ -725,18 +723,18 @@ ANALYSIS INSTRUCTIONS:
 For EACH VEP:
 1. Review all context fields (deadline, activity, compliance, exceptions, phase_risks) and
    each PR's `conversation` dict.
-2. Perform cross-domain reasoning to identify risks (low activity + close deadline = urgent,
-   compliance issues + close deadline = critical, post-freeze work + no exception = blocker).
 
 For EVERY VEP (skip any with "_deterministic_attention" in analysis):
-3. Decide attention_level (needs_attention/watch/ok) per the governance model's phase
-   playbook - judge against fraction_through_phase / days_left_in_phase, not a fixed rule.
-4. List concrete attention_reasons (PR numbers, day counts, unaddressed change requests).
-5. Write a one-sentence health_summary suitable for a board comment.
-6. Note any obvious compliance_flags (policy checklist violations).
-7. Give one suggested_action, or null if ok.
-8. Populate staleness from PR conversation data (fallback: context.activity.days_since_update).
-9. Add ONE entry to `analyses`: {{"tracking_issue_id": <this VEP's tracking_issue_id>,
+2. Decide attention_level (needs_attention/watch/ok) per the governance model's scope table
+   and phase playbook - judge against fraction_through_phase / days_left_in_phase, not a
+   fixed rule.
+3. List concrete attention_reasons (PR numbers, day counts, unaddressed change requests).
+4. Write a one-sentence health_summary suitable for a board comment.
+5. Note any obvious compliance_flags (policy checklist violations).
+6. Give one suggested_action as "<role> to <action>" (role: author, reviewer, approver,
+   owner, release team), or null when nobody needs to act.
+7. Populate staleness from PR conversation data (fallback: context.activity.days_since_update).
+8. Add ONE entry to `analyses`: {{"tracking_issue_id": <this VEP's tracking_issue_id>,
    "attention": {{attention_level, attention_reasons, health_summary, compliance_flags,
    suggested_action, staleness, phase}}}}.
 
@@ -771,7 +769,7 @@ blocking labels, or stalled for months with bot-only activity, means the work is
 landed - such a VEP is at least "watch".
 
 For ALL VEPs:
-10. Generate alerts for issues needing attention.
+9. Generate alerts for issues needing attention.
 
 Return `analyses` (one entry per VEP with tracking_issue_id + attention object, omitting
 VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and

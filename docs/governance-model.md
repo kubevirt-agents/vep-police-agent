@@ -41,7 +41,7 @@ urgent at 90% through Implementation than at 10%.
 
 | Phase / position | Healthy (no attention) | Needs attention |
 |---|---|---|
-| Design, early | proposal PR exists & under review | no proposal PR; VEP not yet Tracked on board |
+| Design, early | proposal PR exists & under review | no proposal PR |
 | Design, near VEP Freeze | proposal reviewed, sign-offs landing | proposal unmerged, no SIG review, no sign-off |
 | Impl, just started | no impl PRs yet | (none — normal) |
 | Impl, mid | impl PRs open & progressing | impl PR open but silent for weeks; changes-requested unaddressed |
@@ -77,6 +77,20 @@ stage, not against whether a proposal PR is currently open:
   stale status fields, the VEP still sitting on the board after completion -
   is a cleanup note (at most "watch"), not needs-attention, once the
   targeted stage has landed.
+
+### Scope
+
+Being on the board does not by itself commit a VEP to this release. Status
+"Proposed for consideration" means the owner wants this release. Moving a VEP
+to Tracked is the release team's call, never a next step to ask for. Missing
+labels on the tracking issue and an outdated board Status never make a VEP
+needs-attention on their own. The scope table caps the verdict before the
+phase playbook applies: when a row matches, its level is the ceiling.
+
+| Scope | Verdict | Next step |
+|---|---|---|
+| Unconfirmed: Status is empty/unset and the owner has not declared the current release as the target | "watch" (YELLOW) at most | owner to confirm the current release or drop it |
+| Out of scope, even if still on the board: closed, Removed, the owner said not this release, or the targeted stage already shipped | "ok" (GREEN) | release team to remove it from this release's board |
 
 ## Policy & compliance checklist
 

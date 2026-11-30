@@ -71,8 +71,8 @@ def get_urgency_level(vep: Any) -> tuple[str, str]:
 def status_comment(vep: Any) -> str:
     """Render a board/table status comment from a VEP's attention assessment.
 
-    Format: "<health_summary> - <top reason>" with a trailing "[STALE]" marker
-    when the VEP's staleness signal is set. Falls back gracefully when
+    Format: "<health_summary> - <top reason>", then "Next: <role> to <action>."
+    when the assessment has a suggested_action. Falls back gracefully when
     analysis/attention data is missing.
     """
     if not hasattr(vep, 'analysis') or not vep.analysis:
@@ -90,9 +90,10 @@ def status_comment(vep: Any) -> str:
         if top_reason and top_reason not in comment:
             comment = f"{comment} - {top_reason}"
 
-    staleness = attention.get("staleness") or {}
-    if staleness.get("is_stale"):
-        comment += " [STALE]"
+    # The LLM writes the action as a sentence with its own trailing period.
+    action = (attention.get("suggested_action") or "").strip().rstrip(".")
+    if action:
+        comment = f"{comment} Next: {action}."
 
     return comment
 
