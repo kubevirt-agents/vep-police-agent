@@ -19,10 +19,13 @@ class AttentionLevel(str, Enum):
 
 
 class Staleness(BaseModel):
-    """Grounded staleness signal, derived from PR conversation data when available."""
+    """Grounded staleness signal, derived from PR conversation data when available.
+
+    Days since the last human activity only - whether that many days of
+    silence is alarming is phase- and turn-dependent, so no fixed threshold
+    flag is stored (the code-computed waiting_on facts carry that judgment).
+    """
     days_since_human_activity: int | None = None
-    is_stale: bool = False
-    stale_reason: str | None = None
 
 
 class AttentionReason(BaseModel):

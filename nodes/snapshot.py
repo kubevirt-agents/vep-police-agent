@@ -231,8 +231,6 @@ def _build_vep_record(
     # Attention assessment from analysis
     attention = vep.analysis.get("attention", {}) if vep.analysis else {}
     attention_level = attention.get("attention_level", "unknown")
-    staleness = attention.get("staleness", {}) or {}
-    is_stale = staleness.get("is_stale", False)
 
     # Compliance
     compliance = {}
@@ -283,7 +281,6 @@ def _build_vep_record(
         "promotion_phase": promotion_phase,
         "urgency": urgency_by_vep.get(vep_num),
         "attention_level": attention_level,
-        "is_stale": is_stale,
         "compliance": compliance,
         "days_since_update": days_since_update,
         "review_lag_days": review_lag_days,

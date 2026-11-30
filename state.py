@@ -121,10 +121,17 @@ class PRInfo(BaseModel):
     # blocking labels feed the "implementation is demonstrably blocked" guard.
     labels: list[str] = []
 
+    # Draft PRs are the author's unfinished work: never "awaiting review".
+    # From the PR listings (both repos) and the conversation fetch.
+    is_draft: bool = False
+
     # Grounded conversation signals (see services.indexer.derive_pr_conversation_signals):
     # reviews, approved_count, changes_requested_count, changes_requested_unaddressed,
     # unaddressed_by, last_comment_author, last_comment_date,
-    # days_since_last_human_activity, last_commit_pushed_at. Empty dict if not enriched.
+    # days_since_last_human_activity, last_commit_pushed_at, is_draft, labels,
+    # blocking_labels, has_lgtm, has_approved, commit_count, waiting_on,
+    # waiting_reason, waiting_days, days_since_author_activity,
+    # recent_comments. Empty dict if not enriched.
     conversation: dict[str, Any] = Field(default_factory=dict)
 
     # Full GitHub API response stored here for reference

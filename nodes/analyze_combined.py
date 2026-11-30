@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from config.config import ANALYZE_USE_TOOLS
 from nodes.alert_formatting import build_markdown_table, build_vep_summary_table
-from services.indexer import create_indexed_context
+from services.indexer import create_indexed_context, is_blocking_label, is_bot_login
 from services.llm_helper import invoke_llm_check
 from services.release_membership import ReleaseBoundary, release_boundary
 from services.response_models import (
@@ -25,11 +25,6 @@ from services.utils import log
 from state import PRInfo, VEPState
 
 _GOVERNANCE_MODEL_CACHE: str | None = None
-
-# Days without human activity beyond which a VEP/PR is considered stale.
-# Used only for the deterministic prefill/fallback layers - the LLM makes its
-# own phase-aware judgment via the governance model doc.
-_STALE_DAYS = 7
 
 
 def _load_governance_model() -> str:
@@ -98,15 +93,6 @@ def _classify_effective_impl_prs(vep, boundary: ReleaseBoundary | None) -> list[
     return impl_prs
 
 
-def _is_blocking_label(label: str) -> bool:
-    """Return True if a PR label blocks merging (hold, rotten, needs-rebase)."""
-    return (
-        label.startswith("do-not-merge/")
-        or label == "lifecycle/rotten"
-        or label == "needs-rebase"
-    )
-
-
 def _days_since(timestamp: str | None, now: datetime) -> int | None:
     """Days between an ISO timestamp and `now`, or None if unparsable."""
     if not timestamp:
@@ -126,8 +112,9 @@ def _impl_pr_summary(vep, boundary: ReleaseBoundary | None) -> list[dict[str, An
     Full implementation_prs are stripped during design phase (impl completeness
     is not judged there), but the "Already-designed and landed work" rule still
     needs impl BLOCKERS visible: a targeted stage whose implementation PRs are
-    on hold/rotten or stalled is not healthy, and the model must be able to
-    apply that guard. Each entry carries the guard-relevant fields only.
+    drafts, on hold, failing DCO or stalled is not healthy, and the model must
+    be able to apply that guard. Each entry carries the guard-relevant fields
+    only, including the code-computed whose-turn state.
     """
     now = datetime.now(UTC)
     summary = []
@@ -138,13 +125,17 @@ def _impl_pr_summary(vep, boundary: ReleaseBoundary | None) -> list[dict[str, An
             "number": pr.number,
             "title": pr.title,
             "state": pr.state,
-            "blocking_labels": [l for l in (pr.labels or []) if _is_blocking_label(l)],
+            "is_draft": pr.is_draft or bool(conversation.get("is_draft")),
+            "blocking_labels": [l for l in (pr.labels or []) if is_blocking_label(l)],
             "days_since_last_commit": _days_since(last_commit_at, now),
             "days_since_last_human_activity": conversation.get("days_since_last_human_activity"),
             "last_activity_author": conversation.get("last_comment_author"),
             "recent_activity_bot_only": _is_bot_only_activity(conversation),
             "approved_count": conversation.get("approved_count", 0),
             "changes_requested_unaddressed": conversation.get("changes_requested_unaddressed", False),
+            "waiting_on": conversation.get("waiting_on"),
+            "waiting_reason": conversation.get("waiting_reason"),
+            "waiting_days": conversation.get("waiting_days"),
         })
     return summary
 
@@ -171,23 +162,25 @@ def _is_bot_only_activity(conversation: dict[str, Any]) -> bool:
     A lifecycle bot (kubevirt-commenter-bot) commenting on an otherwise silent
     PR is the rotten/stale marker itself, not human activity - fetch-time
     staleness figures may predate the bot-login filter and count it as human.
+    Shares the indexer's bot-login check so the two can never disagree (e.g.
+    on suffixless app logins).
     """
     author = conversation.get("last_comment_author")
     if not author:
         return False
-    return (
-        author.endswith(("[bot]", "-bot"))
-        or author in ("kubevirt-prow", "k8s-ci-robot", "kubevirt-bot")
-    )
+    return is_bot_login(author)
 
 
 def _compute_staleness(vep) -> dict[str, Any]:
-    """Derive a staleness dict, preferring grounded WS3 conversation data.
+    """Derive the days-since-human-activity dict, preferring grounded
+    conversation data.
 
     Looks at `days_since_last_human_activity` across all of a VEP's PRs
     (implementation + enhancement) and takes the minimum (freshest signal).
     Falls back to `vep.activity.days_since_update` when no PR has been
-    conversation-enriched.
+    conversation-enriched. The fixed-threshold is_stale flag is gone: whether
+    N days of silence is alarming is phase- and turn-dependent, which is what
+    the waiting_on facts and the governance model express.
     """
     days: int | None = None
     for pr in list(vep.implementation_prs or []) + list(vep.enhancement_prs or []):
@@ -198,13 +191,7 @@ def _compute_staleness(vep) -> dict[str, Any]:
     if days is None and vep.activity:
         days = vep.activity.days_since_update
 
-    is_stale = days is not None and days > _STALE_DAYS
-    stale_reason = f"No human activity for {days} days" if is_stale else None
-    return {
-        "days_since_human_activity": days,
-        "is_stale": is_stale,
-        "stale_reason": stale_reason,
-    }
+    return {"days_since_human_activity": days}
 
 
 def _reason(kind: str, text: str) -> dict[str, str]:
@@ -266,8 +253,6 @@ def _prefill_phase_risk_attention(
         days_to_deadline = risk.get("days_to_deadline", 0)
         staleness = {
             "days_since_human_activity": days_inactive,
-            "is_stale": days_inactive > _STALE_DAYS,
-            "stale_reason": f"No human activity for {days_inactive} days" if days_inactive > _STALE_DAYS else None,
         }
 
         if risk.get("proposal_merged"):
@@ -330,13 +315,50 @@ def _prefill_phase_risk_attention(
     return prefilled
 
 
+def _waiting_summary(prs) -> dict[str, Any]:
+    """Aggregate the code-computed whose-turn state over a VEP's open PRs.
+
+    Returns the maximum reviewer/approver-side wait in days, whether any open
+    PR is the author's turn, and the freshest human activity across the PRs
+    (for the no-waiting-facts fallback). Conversation dicts from older index
+    shapes carry none of the waiting fields and simply yield no facts.
+    """
+    author_turn = False
+    reviewer_wait_days: int | None = None
+    days_since_human_activity: int | None = None
+    for pr in prs:
+        if getattr(pr, "state", "open") != "open":
+            continue
+        conversation = getattr(pr, "conversation", None) or {}
+        if not conversation:
+            continue
+        waiting_on = conversation.get("waiting_on")
+        if waiting_on == "author":
+            author_turn = True
+        elif waiting_on in ("reviewers", "approver"):
+            days = conversation.get("waiting_days")
+            if isinstance(days, int) and (reviewer_wait_days is None or days > reviewer_wait_days):
+                reviewer_wait_days = days
+        days = conversation.get("days_since_last_human_activity")
+        if isinstance(days, int) and (days_since_human_activity is None or days < days_since_human_activity):
+            days_since_human_activity = days
+    return {
+        "author_turn": author_turn,
+        "reviewer_wait_days": reviewer_wait_days,
+        "days_since_human_activity": days_since_human_activity,
+    }
+
+
 def _generic_fallback_attention(
     vep, release_phase: str, phase_detail: dict[str, Any], boundary: ReleaseBoundary | None,
 ) -> dict[str, Any]:
     """Deterministic best-effort attention when the LLM didn't produce one.
 
     This is a safety net for batch failures / dropped VEPs / invalid LLM
-    output - the primary reasoning path is the LLM + governance model.
+    output - the primary reasoning path is the LLM + governance model. Levels
+    follow the waiting facts: an author-turn PR is watch (the author's
+    business, not a maintainer emergency), a reviewer/approver-side wait of
+    21+ days is needs_attention, and shorter waits stay ok/watch.
     """
     staleness = _compute_staleness(vep)
     fraction = phase_detail.get("fraction_through_phase")
@@ -368,13 +390,39 @@ def _generic_fallback_attention(
                 "phase": release_phase,
             }
 
-        level = AttentionLevel.NEEDS_ATTENTION if staleness["is_stale"] else AttentionLevel.OK
-        summary = "Proposal PR open and stale." if staleness["is_stale"] else "Proposal PR open with recent activity."
+        waiting = _waiting_summary(vep.enhancement_prs)
+        if waiting["reviewer_wait_days"] is not None and waiting["reviewer_wait_days"] >= 21:
+            days = waiting["reviewer_wait_days"]
+            level = AttentionLevel.NEEDS_ATTENTION
+            summary = f"Proposal PR waiting on reviewers for {days} days."
+            action = "release team to ping the proposal reviewers"
+        elif waiting["author_turn"]:
+            level = AttentionLevel.WATCH
+            summary = "Proposal PR waiting on the author."
+            if waiting["reviewer_wait_days"] is not None:
+                summary += (f" Another proposal PR has waited on reviewers for "
+                            f"{waiting['reviewer_wait_days']} days.")
+            action = "author to address the change request or blockers on the proposal PR"
+        elif waiting["reviewer_wait_days"] is not None and waiting["reviewer_wait_days"] >= 7:
+            days = waiting["reviewer_wait_days"]
+            level, summary = AttentionLevel.WATCH, f"Proposal PR waiting on reviewers for {days} days."
+            action = None
+        elif waiting["reviewer_wait_days"] is not None:
+            level = AttentionLevel.OK
+            summary = "Proposal PR open with the author's part done."
+            action = None
+        elif waiting["days_since_human_activity"] is not None and waiting["days_since_human_activity"] > 14:
+            days = waiting["days_since_human_activity"]
+            level, summary = AttentionLevel.WATCH, f"No human activity on the proposal PR for {days} days."
+            action = None
+        else:
+            level, summary = AttentionLevel.OK, "Proposal PR open with recent activity."
+            action = None
         return {
             "attention_level": level,
             "attention_reasons": [_reason("activity", summary)],
             "health_summary": summary,
-            "suggested_action": "release team to ping the proposal reviewers" if level == AttentionLevel.NEEDS_ATTENTION else None,
+            "suggested_action": action,
             "staleness": staleness,
             "phase": release_phase,
         }
@@ -393,14 +441,29 @@ def _generic_fallback_attention(
                 "staleness": staleness,
                 "phase": release_phase,
             }
-        level = AttentionLevel.NEEDS_ATTENTION if staleness["is_stale"] else AttentionLevel.WATCH
+        waiting = _waiting_summary(effective_prs)
         merged_count = sum(1 for pr in effective_prs if pr.state == "merged")
         summary = f"{merged_count}/{len(effective_prs)} implementation PRs merged."
+        action = None
+        if waiting["reviewer_wait_days"] is not None and waiting["reviewer_wait_days"] >= 21:
+            level = AttentionLevel.NEEDS_ATTENTION
+            action = "reviewer to review the open implementation PRs"
+        elif waiting["author_turn"]:
+            level = AttentionLevel.WATCH
+            action = "author to address the blockers on the open implementation PRs"
+            if waiting["reviewer_wait_days"] is not None:
+                summary += (f" Another PR has waited on reviewers for "
+                            f"{waiting['reviewer_wait_days']} days.")
+        elif waiting["days_since_human_activity"] is not None and waiting["days_since_human_activity"] > 14:
+            level = AttentionLevel.WATCH
+            summary += f" No human activity for {waiting['days_since_human_activity']} days."
+        else:
+            level = AttentionLevel.WATCH
         return {
             "attention_level": level,
             "attention_reasons": [_reason("coverage", summary)],
             "health_summary": summary,
-            "suggested_action": "reviewer to review the open implementation PRs" if level == AttentionLevel.NEEDS_ATTENTION else None,
+            "suggested_action": action,
             "staleness": staleness,
             "phase": release_phase,
         }
@@ -610,13 +673,33 @@ INPUT: Each VEP has raw context data from fetch nodes:
   shipped in the previous release (e.g. "kubevirt#424242 shipped in v1.10").
   Read it as landed work, not current-cycle progress.
 - During the design phase each VEP carries "impl_pr_summary" instead of implementation_prs:
-  its current-release impl PRs reduced to {{number, title, state, blocking_labels, staleness}}.
+  its current-release impl PRs reduced to {{number, title, state, is_draft, blocking_labels,
+  waiting_on, waiting_reason, waiting_days, days_since_last_commit,
+  days_since_last_human_activity, last_activity_author, recent_activity_bot_only,
+  approved_count, changes_requested_unaddressed}}.
   Use it ONLY for the blocked-implementation guard (see RELEASE-AWARENESS in the user
   prompt) - never to judge implementation completeness during design.
 - Each PR (enhancement_prs / implementation_prs) carries a "conversation" dict when enriched:
-  reviews, approved_count, changes_requested_count, changes_requested_unaddressed, unaddressed_by,
-  last_comment_author, last_comment_date, days_since_last_human_activity, last_commit_pushed_at.
-  This is GROUND-TRUTH reviewer sentiment - prefer it over guessing from staleness alone.
+  reviews (each reviewer's latest non-COMMENTED review; a CHANGES_REQUESTED stands until that
+  reviewer approves or it is dismissed), approved_count, changes_requested_count,
+  changes_requested_unaddressed, unaddressed_by, is_draft, labels, blocking_labels, has_lgtm,
+  has_approved, commit_count, waiting_on, waiting_reason, waiting_days,
+  days_since_author_activity, days_since_last_human_activity, last_commit_pushed_at,
+  recent_comments.
+  This is GROUND-TRUTH reviewer sentiment and turn state - prefer it over guessing from
+  staleness alone. waiting_on is whose turn it is, computed in code: "author" (draft, own hold,
+  failing DCO, needs-rebase, or an unaddressed change request), "reviewers"
+  (a push awaits first review or re-review after a change request, or lgtm is missing),
+  "approver" (lgtm present, approve missing), or none with reason "approved" (both lgtm and
+  approved present - merge-ready, a hold label stays a blocking fact). waiting_days counts
+  from when that turn started: the awaiting-review and re-review waits count from the
+  author's first push after the latest maintainer engagement (a rebase does not restart
+  it unless a maintainer engaged after the answering push), or from ready-for-review when
+  no maintainer ever engaged.
+  days_since_author_activity and days_since_last_human_activity measure silence
+  (pushes and human comments count, slash commands and bot comments do not). A lifecycle
+  label in blocking_labels marks dormancy (45+ days stale, 90+ rotten) - a consequence of
+  the wait, not whose turn it is.
 - tracking_issue (when populated) carries the VEP's own stated plan/criteria in its body - use it
   to judge whether delivered work covers what was promised.
 - current_milestone.status / target_stage / promotion_phase are the board's human-set fields.
@@ -637,10 +720,11 @@ INPUT: Each VEP has raw context data from fetch nodes:
     comment @-mentioning them) with its age in days - context only. A ping younger than
     the silence threshold is never an attention reason by itself.
   - "owner_silent" / "owner_silent_band": the ask passed the silence threshold (14 days,
-    or 7 within three weeks of a freeze). A silent owner is at most "watch", with
-    "owner to confirm the current release or drop it" as the next step - only
-    owner_silent_band "needs_attention" (the next freeze is within three weeks) may be
-    needs_attention. Never do this date math yourself; trust the band.
+    or 7 within three weeks of a freeze); a standing change request on an open PR of the
+    VEP, not answered by a later push, counts as the ask too. A silent owner is at most
+    "watch", with "owner to confirm the current release or drop it" as the next step -
+    only owner_silent_band "needs_attention" (the next freeze is within three weeks) may
+    be needs_attention. Never do this date math yourself; trust the band.
 
 YOUR ANALYSIS TASKS:
 
@@ -650,12 +734,16 @@ YOUR ANALYSIS TASKS:
    - Note if VEP is merged (safe) vs still pending
 
 2. ACTIVITY ANALYSIS:
-   - Identify stale VEPs (no human activity for >7 days during active development)
+   - Judge dormancy from the turn state: a PR waiting_on reviewers/approver with a large
+     waiting_days and no recent human discussion is stuck, one with recent discussion is alive.
+     Slash commands and bot comments are not human activity.
    - Note unusual patterns (burst of activity, sudden silence)
    - Consider activity relative to deadline proximity
 
 3. COMPLIANCE CHECK:
-   - Flag missing approvals (implementation PR carries no lgtm or approved label)
+   - Flag blocked PRs: draft, do-not-merge holds, failing DCO, needs-rebase, lifecycle labels
+     (conversation.is_draft / blocking_labels, on proposal and implementation PRs alike)
+   - Flag missing approvals: an open PR past the author's turn with neither lgtm nor approved
    - Identify incomplete template sections
    - Note implementation PR status
 
@@ -690,10 +778,9 @@ YOUR ANALYSIS TASKS:
       @handle. Examples: "reviewer to re-review the proposal PR after the latest push",
       "owner to confirm {current_release} or drop it". The board shows it as
       "Next: <role> to <action>." Null only when nobody needs to act.
-   f) staleness: {{"days_since_human_activity": int|null, "is_stale": bool, "stale_reason": str|null}} -
-      derive days_since_human_activity from the freshest PR `conversation.days_since_last_human_activity`
-      (fall back to context.activity.days_since_update if no conversation data). is_stale = true if
-      that exceeds ~7 days during active phases.
+   f) staleness: {{"days_since_human_activity": int|null}} - derive it from the freshest PR
+      `conversation.days_since_last_human_activity` (fall back to
+      context.activity.days_since_update if no conversation data).
    g) phase: echo the current release phase string.
 
    This `attention` object becomes this VEP's entry in the top-level `analyses` list (see task 6).
@@ -821,11 +908,11 @@ merged/approved. That shortcut is VOID whenever either guard fails:
     cover the new stage: if no open or merged proposal defines the new stage's
     requirements, flag the gap.
 (b) BLOCKED IMPL: the targeted stage's implementation is demonstrably blocked - an open
-    current-release impl PR with blocking labels (do-not-merge/*, lifecycle/rotten,
-    needs-rebase) in impl_pr_summary, or stalled (no commits for a month+, no approvals,
-    bot-only activity). Bot accounts are NOT human activity: a recent comment by a
-    lifecycle bot (e.g. kubevirt-commenter-bot applying lifecycle/rotten) on an otherwise
-    silent PR is itself a blocker signal, not freshness.
+    current-release impl PR that is a draft or carries blocking labels (do-not-merge/*,
+    needs-rebase, failing DCO, lifecycle/*) in impl_pr_summary, or stalled (no commits for
+    a month+, no approvals, bot-only activity). Bot accounts are NOT human activity: a
+    recent comment by a lifecycle bot (e.g. kubevirt-commenter-bot applying
+    lifecycle/rotten) on an otherwise silent PR is itself a blocker signal, not freshness.
 During design phase, do NOT judge implementation completeness and do NOT expect impl PRs
 to exist - but impl PR blockers still count via guard (b). Each VEP's impl_pr_summary
 lists its current-release impl PRs exactly for that guard; full implementation_prs are
@@ -931,28 +1018,18 @@ VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and
     if attention_count > 0:
         log(f"Attention assessments: {attention_count} VEP(s)", node="analyze_combined")
 
-        # Log VEPs needing attention and stale VEPs
+        # Log VEPs needing attention
         needs_attention_veps = []
-        stale_veps = []
         for vep in updated_veps:
             if hasattr(vep, 'analysis') and vep.analysis and vep.analysis.get("attention"):
                 attn = vep.analysis["attention"]
                 level = attn.get("attention_level")
-                staleness = attn.get("staleness") or {}
-                is_stale = staleness.get("is_stale", False)
-                days_inactive = staleness.get("days_since_human_activity") or 0
 
                 if level == AttentionLevel.NEEDS_ATTENTION.value:
                     needs_attention_veps.append(f"{vep.name} ({level})")
 
-                if is_stale:
-                    stale_veps.append(f"{vep.name} ({days_inactive}d inactive)")
-
         if needs_attention_veps:
             log(f"VEPs needing attention: {', '.join(needs_attention_veps)}", node="analyze_combined", level="WARNING")
-
-        if stale_veps:
-            log(f"Stale VEPs (no recent human activity): {', '.join(stale_veps)}", node="analyze_combined", level="WARNING")
 
         # Build and log VEP summary table for visibility
         # Also stored in state so downstream nodes (send_slack, send_email) reuse it

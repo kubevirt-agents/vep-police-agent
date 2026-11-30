@@ -215,23 +215,34 @@ query($orgName: String!, $projectNumber: Int!) {
 }
 """
 
-# GraphQL query to fetch grounded conversation data for a single PR: latest
-# per-reviewer review state, most recent commit push, recent comments, and
-# review-dismissal timeline. Used to derive real reviewer-sentiment signals
-# (see services.indexer.derive_pr_conversation_signals) instead of relying
-# on review *counts* alone.
+# GraphQL query to fetch grounded conversation data for a single PR: every
+# recent review with its body, recent comments with bodies, the labeled-event
+# timeline, draft state, labels, author and the commit count. Used to derive
+# per-PR state signals (see services.indexer.derive_pr_conversation_signals):
+# each reviewer's latest non-COMMENTED review (a change request stands until
+# that reviewer approves or it is dismissed - dismissed reviews carry state
+# DISMISSED), holds and their placement, and whose turn it is. Runs once per
+# candidate PR every cycle, so its requested volume is kept bounded.
 _PR_CONVERSATION_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      latestReviews(last: 50) {
+      isDraft
+      createdAt
+      author { login }
+      labels(first: 50) {
+        nodes { name }
+      }
+      reviews(last: 100) {
         nodes {
           author { login }
           state
           submittedAt
+          body
         }
       }
       commits(last: 1) {
+        totalCount
         nodes {
           commit {
             committedDate
@@ -239,17 +250,39 @@ query($owner: String!, $repo: String!, $number: Int!) {
           }
         }
       }
-      comments(last: 20) {
+      comments(last: 30) {
         nodes {
           author { login }
           createdAt
+          body
         }
       }
-      timelineItems(last: 30, itemTypes: [REVIEW_DISMISSED_EVENT]) {
+      timelineItems(last: 50, itemTypes: [LABELED_EVENT]) {
         nodes {
           __typename
-          ... on ReviewDismissedEvent {
+          ... on LabeledEvent {
+            label { name }
+            actor { login }
             createdAt
+          }
+        }
+      }
+      readyForReview: timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) {
+        nodes {
+          __typename
+          ... on ReadyForReviewEvent {
+            createdAt
+          }
+        }
+      }
+      pushes: timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_COMMIT]) {
+        nodes {
+          __typename
+          ... on HeadRefForcePushedEvent {
+            createdAt
+          }
+          ... on PullRequestCommit {
+            commit { committedDate pushedDate }
           }
         }
       }
@@ -497,7 +530,9 @@ def fetch_merge_base_commit(owner: str, repo: str, base: str, head: str) -> dict
 
 
 def fetch_pr_conversation(owner: str, repo: str, number: int) -> dict[str, Any]:
-    """Fetch raw conversation data (reviews, commits, comments, dismissals) for one PR.
+    """Fetch raw conversation data (reviews, commits, comments, label events,
+    draft state, labels, creation and ready-for-review times, push history)
+    for one PR.
 
     This is the raw fetcher only — no derivation/aggregation happens here.
     See `services.indexer.derive_pr_conversation_signals` for the pure function

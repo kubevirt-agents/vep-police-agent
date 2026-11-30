@@ -25,7 +25,7 @@ def _iso(dt: datetime) -> str:
 
 
 def _at(iso: str) -> datetime:
-    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return datetime.fromisoformat(iso)
 
 
 def _days_since(iso: str) -> int:

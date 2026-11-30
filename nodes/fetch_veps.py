@@ -23,11 +23,8 @@ from config.config import (
     KNOWN_SIGS,
 )
 from nodes.analyze_combined import classify_prs_by_release
-from services.attribution import (
-    resolve_impl_pr_ownership,
-    resolve_proposal_pr_ownership,
-)
-from services.indexer import _is_bot_login, _parse_iso_datetime, create_indexed_context
+from services.attribution import resolve_index_ownership
+from services.indexer import _parse_iso_datetime, create_indexed_context, is_bot_login
 from services.release_membership import ReleaseBoundary, release_boundary
 from services.utils import log
 from state import (
@@ -194,7 +191,7 @@ def _filter_human_comments(raw_comments: list[dict[str, Any]] | None) -> list[VE
         if not isinstance(raw, dict):
             continue
         author = raw.get("author")
-        if not author or _is_bot_login(author):
+        if not author or is_bot_login(author):
             continue
         body = raw.get("body") or ""
         if _is_slash_only(body):
@@ -567,7 +564,7 @@ def _owner_silent(
 
 
 def _owner_silent_band(
-    pending_ping: VEPPing | None,
+    silent: bool,
     release_deadlines: dict[str, Any] | None,
     now: datetime,
 ) -> Literal["watch", "needs_attention"] | None:
@@ -575,13 +572,32 @@ def _owner_silent_band(
 
     "watch" normally; "needs_attention" only once the next freeze is within
     three weeks (the release team's RED window for a silent owner). None
-    when the owner is not silent - a pending ask younger than the silence
-    threshold is context, never an attention reason by itself.
+    when the owner is not silent.
     """
-    if not _owner_silent(pending_ping, release_deadlines, now):
+    if not silent:
         return None
     days = _days_to_next_freeze(release_deadlines, now)
     return "needs_attention" if days is not None and days <= 21 else "watch"
+
+
+def _owner_silent_via_change_request(
+    vep: VEPInfo,
+    release_deadlines: dict[str, Any] | None,
+    now: datetime,
+) -> bool:
+    """A standing change request on an open PR of the VEP is also a pending
+    ask to the owner. The PR-state derivation already treats a push after
+    the request as the answer, so only the silence threshold decides here."""
+    threshold = _owner_silence_threshold(release_deadlines, now)
+    for prs in (vep.implementation_prs, vep.enhancement_prs):
+        for pr in prs:
+            if (pr.state or "").lower() != "open":
+                continue
+            conversation = pr.conversation or {}
+            if (conversation.get("waiting_reason") == "unaddressed change request"
+                    and (conversation.get("waiting_days") or 0) >= threshold):
+                return True
+    return False
 
 
 def _owner_logins(vep: VEPInfo) -> set[str]:
@@ -626,8 +642,11 @@ def _apply_tracker_scope_signals(
     vep.scope, vep.scope_evidence = _compute_scope(
         vep, owner_logins, askers, current_release, boundary, open_proposal_count)
     vep.pending_ping = _detect_pending_ping(vep.owner_statements, owner_logins, askers, now)
-    vep.owner_silent = _owner_silent(vep.pending_ping, release_deadlines, now)
-    vep.owner_silent_band = _owner_silent_band(vep.pending_ping, release_deadlines, now)
+    vep.owner_silent = (
+        _owner_silent(vep.pending_ping, release_deadlines, now)
+        or _owner_silent_via_change_request(vep, release_deadlines, now)
+    )
+    vep.owner_silent_band = _owner_silent_band(vep.owner_silent, release_deadlines, now)
 
 
 def _filter_veps(discovered_veps: list, vep_filter: list[str]) -> list:
@@ -912,68 +931,21 @@ def fetch_veps_node(state: VEPState) -> Any:
     log(f"Indexed context loaded: {len(board_veps)} board VEPs, {len(issues_by_number)} issues, {len(vep_files_by_number)} VEP files, {len(kubevirt_prs_by_number)} kubevirt PRs", node="fetch_veps")
 
     # ---- Precompute PR ownership (one PR -> one VEP) ----
-    # Tracker bodies come from the board query (the reliable transport, same
-    # content as the issue) with the issue index as fallback. Board keys may
-    # be int (in-memory) or str (after a JSON cache round-trip), so look up
-    # both, as the other board readers do. Removed / Complete items are
-    # skipped below, exactly as _create_vep_from_board_item skips them, so a
-    # PR listed by both a removed and a live tracker is not ambiguous.
-    issue_bodies_by_id: dict[int, str] = {}
-    for issue_number_key in board_veps:
-        try:
-            tracker_id = int(issue_number_key)
-        except (TypeError, ValueError):
-            continue
-        board_vep = board_veps.get(tracker_id) or board_veps.get(str(tracker_id))
-        if (board_vep or {}).get("fields", {}).get("Status") in ("Removed from Milestone", "Complete"):
-            continue
-        issue = issues_by_number.get(tracker_id)
-        issue_bodies_by_id[tracker_id] = (
-            (board_vep or {}).get("body")
-            or (issue or {}).get("body")
-            or (issue or {}).get("body_preview")
-            or ""
-        )
-
-    # The tracker issues that exist, from the issue index plus the board: a
-    # reference naming one of these is a declaration, anything else (e.g. a
-    # kubevirt PR number) is not.
-    known_issue_numbers: set[int] = set(issues_by_number.keys())
-    for key in board_veps:
-        try:
-            known_issue_numbers.add(int(key))
-        except (TypeError, ValueError):
-            continue
-
-    pr_self_refs: dict[int, int | None] = {}
-    pr_candidates: dict[int, list[int]] = {}
-    for pr_num, pr_data in kubevirt_prs_by_number.items():
-        pr_self_refs[pr_num] = pr_data.get("vep_issue_number")
-        if pr_data.get("vep_issue_candidates"):
-            pr_candidates[pr_num] = pr_data["vep_issue_candidates"]
-    ownership = resolve_impl_pr_ownership(
-        issue_bodies_by_id, pr_self_refs,
-        known_issues=known_issue_numbers, pr_candidates=pr_candidates,
+    # Shared assembly (services.attribution.resolve_index_ownership): the
+    # same inputs the indexer's late enrichment pass resolves against, so
+    # the two cannot drift.
+    enhancements_prs = indexed_context.get("enhancements_prs", [])
+    ownership, proposal_ownership = resolve_index_ownership(
+        board_veps, issues_index, prs_index, enhancements_prs,
     )
 
     # Proposal-PR ownership: same reciprocity model, so the state's
     # enhancement_prs agree with the summary table (a tracker listing with
     # nothing competing owns a PR that declares nothing).
-    enhancements_prs = indexed_context.get("enhancements_prs", [])
     enhancements_by_number = {
         pr["number"]: pr for pr in enhancements_prs
         if isinstance(pr, dict) and pr.get("number")
     }
-    enh_self_refs: dict[int, int | None] = {}
-    enh_candidates: dict[int, list[int]] = {}
-    for pr_num, pr in enhancements_by_number.items():
-        enh_self_refs[pr_num] = pr.get("vep_issue_number")
-        if pr.get("vep_issue_candidates"):
-            enh_candidates[pr_num] = pr["vep_issue_candidates"]
-    proposal_ownership = resolve_proposal_pr_ownership(
-        issue_bodies_by_id, enh_self_refs,
-        known_issues=known_issue_numbers, pr_candidates=enh_candidates,
-    )
     enhancements_prs_by_vep: dict[int, list[dict[str, Any]]] = {}
     for pr_num, (owner, _conflict) in proposal_ownership.items():
         if owner is None or pr_num not in enhancements_by_number:
@@ -1022,6 +994,7 @@ def fetch_veps_node(state: VEPState) -> Any:
                         except (ValueError, AttributeError):
                             pass
                     pr.labels = [l for l in (pr_data.get("labels") or []) if isinstance(l, str)]
+                    pr.is_draft = bool(pr_data.get("is_draft"))
                     pr.conversation = pr_data.get("conversation") or {}
                     enriched_impl_prs.append(pr)
                 else:
@@ -1081,6 +1054,7 @@ def fetch_veps_node(state: VEPState) -> Any:
                             author=pr_data.get("author") or "unknown",
                             merged_at=merged_at,
                             labels=[l for l in (pr_data.get("labels") or []) if isinstance(l, str)],
+                            is_draft=bool(pr_data.get("is_draft")),
                             conversation=pr_data.get("conversation") or {},
                         )
                         vep_info.implementation_prs.append(pr)
@@ -1129,11 +1103,13 @@ def fetch_veps_node(state: VEPState) -> Any:
                     # vep_to_pr_mappings entries lack conversation/labels; fall back to prs_index
                     conversation = pr_data.get("conversation")
                     labels = [l for l in (pr_data.get("labels") or []) if isinstance(l, str)]
+                    is_draft = bool(pr_data.get("is_draft"))
                     if pr_num:
                         idx = kubevirt_prs_by_number.get(pr_num)
                         if idx:
                             conversation = conversation or idx.get("conversation")
                             labels = labels or [l for l in (idx.get("labels") or []) if isinstance(l, str)]
+                            is_draft = is_draft or bool(idx.get("is_draft"))
                     pr = PRInfo(
                         number=pr_num,
                         title=pr_data.get("title", f"PR #{pr_num}"),
@@ -1144,6 +1120,7 @@ def fetch_veps_node(state: VEPState) -> Any:
                         author="unknown",
                         merged_at=merged_at,
                         labels=labels,
+                        is_draft=is_draft,
                         conversation=conversation or {},
                     )
                     vep_info.implementation_prs.append(pr)
@@ -1185,6 +1162,8 @@ def fetch_veps_node(state: VEPState) -> Any:
                     updated_at=updated,
                     author="unknown",
                     merged_at=merged_at,
+                    labels=[l for l in (pr_data.get("labels") or []) if isinstance(l, str)],
+                    is_draft=bool(pr_data.get("is_draft")),
                     conversation=pr_data.get("conversation") or {},
                 )
                 vep_info.enhancement_prs.append(pr)

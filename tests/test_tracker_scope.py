@@ -562,25 +562,28 @@ def test_owner_silence_threshold_near_freeze():
 
 
 def test_owner_silent_band_edges():
-    # 27-day-old ping: silent everywhere in this test.
+    # 27-day-old ping: silent everywhere in this test, so the band edges
+    # below pass the silence in directly.
     old = [_comment("iholder101", "2026-11-01T11:49:47Z",
                     "Hey @keinsword! Any plans for v1.11?")]
     ping = fetch_veps_module._detect_pending_ping(old, {"keinsword"}, _askers(), NOW)
     assert ping.days_unanswered == 27
+    assert fetch_veps_module._owner_silent(ping, V1_11_DEADLINES, NOW) is True
 
     # Next freeze 22 days out: silent, but the band caps at watch.
     deadlines = {"enhancement_freeze": "2026-12-21", "code_freeze": "2027-02-24"}
-    assert fetch_veps_module._owner_silent_band(ping, deadlines, NOW) == "watch"
+    assert fetch_veps_module._owner_silent_band(True, deadlines, NOW) == "watch"
     # 21 days out: inside the RED window before the freeze.
     deadlines = {"enhancement_freeze": "2026-12-20", "code_freeze": "2027-02-24"}
-    assert fetch_veps_module._owner_silent_band(ping, deadlines, NOW) == "needs_attention"
+    assert fetch_veps_module._owner_silent_band(True, deadlines, NOW) == "needs_attention"
     # No deadlines known: watch.
-    assert fetch_veps_module._owner_silent_band(ping, None, NOW) == "watch"
+    assert fetch_veps_module._owner_silent_band(True, None, NOW) == "watch"
     # Not silent (ping below the threshold): no band, context only.
     young = [_comment("iholder101", "2026-11-24T11:49:47Z",
                       "Hey @keinsword! Any plans for v1.11?")]
     young_ping = fetch_veps_module._detect_pending_ping(young, {"keinsword"}, _askers(), NOW)
-    assert fetch_veps_module._owner_silent_band(young_ping, deadlines, NOW) is None
+    assert fetch_veps_module._owner_silent(young_ping, deadlines, NOW) is False
+    assert fetch_veps_module._owner_silent_band(False, deadlines, NOW) is None
 
 
 # --- Owner intent -------------------------------------------------------------
