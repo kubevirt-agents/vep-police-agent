@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from services.attribution import (
+    known_tracker_numbers,
     resolve_impl_pr_ownership,
     resolve_proposal_pr_ownership,
     split_enumerated_impl_prs,
@@ -204,16 +205,9 @@ def build_vep_summary_table(
         issue_body = (issue.get("body") or issue.get("body_preview") or "") if issue else ""
         issue_bodies_by_id[vep.tracking_issue_id] = board_body or issue_body
 
-    # The tracker issues that exist, from the issue index plus the board: a
-    # reference naming one of these is a declaration, anything else (e.g. a
-    # kubevirt PR number) is not. Board keys may be int or str (cache
-    # round-trip).
-    known_issue_numbers: set[int] = set(issues_by_number.keys())
-    for key in board_veps:
-        try:
-            known_issue_numbers.add(int(key))
-        except (TypeError, ValueError):
-            continue
+    # The tracker issues that exist: a reference naming one of these is a
+    # declaration, anything else (e.g. a kubevirt PR number) is not.
+    known_issue_numbers = known_tracker_numbers(board_veps, issues_by_number)
 
     pr_self_refs: dict[int, int | None] = {}
     pr_candidates: dict[int, list[int]] = {}
