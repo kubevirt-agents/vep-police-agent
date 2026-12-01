@@ -281,7 +281,13 @@ def _check_development_phase_risks(
     prs_by_number = {pr.get("number"): pr for pr in prs_index if isinstance(pr, dict)}
 
     # Check each board VEP for implementation status
-    for vep_issue_num, board_vep in board_veps.items():
+    for vep_key, board_vep in board_veps.items():
+        # Board keys may be str (JSON cache round-trip) while the PR index's
+        # vep_issue_number is int - compare on the int tracking id.
+        try:
+            vep_issue_num = int(vep_key)
+        except (TypeError, ValueError):
+            continue
         status = board_vep.get("fields", {}).get("Status", "")
 
         # Only check tracked VEPs
