@@ -19,6 +19,9 @@ analysis reads instead of guessing.
 Also relates VEPs to each other in code (services.related_veps): a child
 waiting on a stalled parent, or a design shared across trackers, is only
 visible across VEPs.
+
+Finally turns mismatches between those facts and the human-owned board
+fields into the digest's board hygiene lines (services.board_hygiene).
 """
 
 import re
@@ -38,6 +41,7 @@ from services.attribution import (
     resolve_index_ownership,
     resolve_proposal_pr_ownership,
 )
+from services.board_hygiene import board_hygiene_digest
 from services.indexer import _parse_iso_datetime, create_indexed_context, is_bot_login
 from services.related_veps import build_relations
 from services.release_membership import (
@@ -1366,6 +1370,12 @@ def fetch_veps_node(state: VEPState) -> Any:
     if vep_filter:
         discovered_veps = _filter_veps(discovered_veps, vep_filter)
 
+    # ---- Board hygiene (human fields, digest only) ----
+    # Computed here, where this cycle's index completeness is known.
+    board_hygiene = board_hygiene_digest(discovered_veps, current_release,
+                                         index_complete=not index_alerts)
+    log(f"Board hygiene: {len(board_hygiene)} digest line(s)", node="fetch_veps")
+
     # Thread the previous cycle's level memory onto the rebuilt VEPs.
     _carry_previous_attention(existing_veps, discovered_veps)
 
@@ -1402,5 +1412,6 @@ def fetch_veps_node(state: VEPState) -> Any:
         "last_check_times": last_check_times,
         "next_tasks": next_tasks,
         "sheets_need_update": True,
+        "board_hygiene": board_hygiene,
         **({"alerts": index_alerts} if index_alerts else {}),
     }

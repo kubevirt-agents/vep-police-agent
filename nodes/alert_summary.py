@@ -4,6 +4,7 @@ This node receives alerts from analyze_combined and:
 1. Prioritizes and limits to ~20 most significant alerts
 2. Generates executive summary format for notifications
 3. Highlights changes since last report
+4. Appends the board hygiene section computed by fetch_veps
 """
 
 import json
@@ -302,6 +303,12 @@ Keep alerts concise. Limit to the top {MAX_ALERTS} by severity."""
         summary_text = _build_fallback_summary(formatted_alerts, veps, general_insights)
         executive_summary = ""
         changes_since_last = ""
+
+    # Deterministic lines, appended after either summary path so an LLM
+    # summary cannot reword or drop them.
+    board_hygiene = state.get("board_hygiene") or []
+    if board_hygiene:
+        summary_text += "\n\nBOARD HYGIENE\n" + "\n".join(f"- {line}" for line in board_hygiene)
 
     log_msg = f"Summary: {len(formatted_alerts)} alert(s)"
     if severity_counts:

@@ -22,6 +22,25 @@ SEVERITY_COLORS = {
     "low": "#388e3c",       # Green
 }
 
+# Slack rejects section text over 3000 chars; leave room for a heading.
+SECTION_TEXT_LIMIT = 2900
+
+
+def _line_chunks(text: str, limit: int) -> list[str]:
+    """Split text at line breaks into chunks of at most limit chars (a single
+    longer line is cut)."""
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        candidate = f"{current}\n{line}" if current else line
+        if current and len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    chunks.append(current)
+    return [chunk[:limit] for chunk in chunks]
+
 
 def _format_slack_message(alerts: list[dict[str, Any]], alert_summary_text: str, table_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Format alerts as a Slack Block Kit message with color-coded attachments.
@@ -124,15 +143,17 @@ def _format_slack_message(alerts: list[dict[str, Any]], alert_summary_text: str,
         })
         blocks.append({"type": "divider"})
 
-    # Add summary if provided
+    # Add summary if provided, split across sections so its tail (the board
+    # hygiene digest) is not cut at the per-section text limit
     if alert_summary_text:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": f"*Summary:*\n{alert_summary_text[:2000]}"
-            }
-        })
+        for index, chunk in enumerate(_line_chunks(alert_summary_text, SECTION_TEXT_LIMIT)):
+            blocks.append({
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": f"*Summary:*\n{chunk}" if index == 0 else chunk
+                }
+            })
 
     # Add detailed alerts
     blocks.append({
