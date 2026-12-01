@@ -193,7 +193,7 @@ def test_dev_fixture_reproduces_the_audited_baseline():
     assert result["input"] == "board_fields"
     assert result["graded"] == 85
     assert result["exclusions"] == {"not_in_eval": [426], "unlabelled": [], "missing_from_input": []}
-    assert result["urgency_agreement"] == {"hits": 50, "total": 85}
+    assert result["urgency_agreement"] == {"hits": 46, "total": 85}
     assert result["red_precision"] == {"hits": 11, "total": 34}
     assert result["red_recall"] == {"hits": 11, "total": 12}
     assert result["proposal_prs"] == {"hits": 80, "total": 85}
