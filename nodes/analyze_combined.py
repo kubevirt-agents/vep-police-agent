@@ -560,9 +560,11 @@ def analyze_combined_node(state: VEPState) -> Any:
        - vep.context.deadline: days to EF/CF, freeze status, target release
        - vep.context.activity: last updates, recent events, staleness
        - vep.context.compliance: PR status, labels, template completeness
-       - vep.context.exceptions: exception issues, post-freeze activity
+       - vep.context.exceptions: exception issues, post-Enhancement-Freeze activity
     2. Performs holistic reasoning anchored to docs/governance-model.md:
-       - Post-freeze commits without exception = ALERT
+       - Code Freeze window: only approved-vep, critical-bugfix or
+         exception-covered impl PRs may merge (see the code-computed
+         post_freeze fact - never guess the freeze state)
     3. Updates vep.analysis with combined insights and an attention verdict
        (see services.response_models.VEPAttention) - the agent steers
        maintainer attention, it does not predict merge probability.
@@ -667,7 +669,7 @@ INPUT: Each VEP has raw context data from fetch nodes:
 - context.deadline: {{days_until_ef, days_until_cf, ef_passed, cf_passed, vep_merged, target_release}}
 - context.activity: {{last_issue_update, last_pr_update, days_since_update, recent_comments, recent_commits}}
 - context.compliance: {{pr_state, sig_labels, implementation_prs, template sections}}
-- context.exceptions: {{exception_issue_number, exception_issue_state, has_post_ef_commits, has_post_cf_commits}}
+- context.exceptions: {{exception_issue_number, exception_issue_state, exception_labels, has_post_ef_commits}}
 - context.phase_risks: {{has_risks, phase, proposal_pr, stale_impl_prs, missing_impl_prs, days_to_deadline, risk_level}}
 - Each VEP carries "previous_release_work": one fact per impl PR that already
   shipped in the previous release (e.g. "kubevirt#424242 shipped in v1.10").
@@ -683,7 +685,8 @@ INPUT: Each VEP has raw context data from fetch nodes:
   reviews (each reviewer's latest non-COMMENTED review; a CHANGES_REQUESTED stands until that
   reviewer approves or it is dismissed), approved_count, changes_requested_count,
   changes_requested_unaddressed, unaddressed_by, is_draft, labels, blocking_labels, has_lgtm,
-  has_approved, commit_count, waiting_on, waiting_reason, waiting_days,
+  has_approved, approved_vep_labeled_at (when the approved-vep label was last applied),
+  commit_count, waiting_on, waiting_reason, waiting_days,
   days_since_author_activity, days_since_last_human_activity, last_commit_pushed_at,
   recent_comments.
   This is GROUND-TRUTH reviewer sentiment and turn state - prefer it over guessing from
@@ -725,6 +728,16 @@ INPUT: Each VEP has raw context data from fetch nodes:
     "watch", with "owner to confirm the current release or drop it" as the next step -
     only owner_silent_band "needs_attention" (the next freeze is within three weeks) may
     be needs_attention. Never do this date math yourself; trust the band.
+  - "post_freeze": the Code-Freeze merge policy, computed in code (null when not
+    computed). "in_code_freeze" says the Code Freeze window is in effect - from the
+    schedule's Code Freeze to its Code Thaw, when merging rules return to normal (never
+    guesswork). "merge_eligible_impl_prs" lists open impl PRs on a freeze merge route:
+    approved-vep, or a critical bugfix (kind/bug or kind/flake with
+    priority/critical-urgent) - they may merge during the freeze and are awaiting merge,
+    NOT incomplete, NOT stale by freeze standards, and NOT lacking an exception (rebase
+    churn that re-adds lgtm is routine). "merge_blocked_impl_prs" lists open impl PRs
+    without a label route - during the freeze they can merge only via a granted exception
+    (check context.exceptions) or by waiting for the thaw.
 
 YOUR ANALYSIS TASKS:
 
@@ -747,10 +760,14 @@ YOUR ANALYSIS TASKS:
    - Identify incomplete template sections
    - Note implementation PR status
 
-4. EXCEPTION HANDLING:
-   - Flag post-freeze commits without approved exception
-   - Check exception request status
-   - Validate exception justification if present
+4. CODE FREEZE POLICY (only when post_freeze.in_code_freeze is true):
+   - Treat merge_eligible_impl_prs as awaiting merge - do NOT flag them as incomplete,
+     stale, or exception-lacking while the freeze lasts.
+   - For merge_blocked_impl_prs: check the exception request status (context.exceptions)
+     and flag the PR when no exception covers the work - during the freeze it needs a
+     label route (approved-vep, or kind/bug or kind/flake with priority/critical-urgent)
+     or a granted exception.
+   - Validate exception justification if present.
 
 5. ATTENTION ASSESSMENT (FOR EVERY VEP):
    You MUST generate an `attention` object for EVERY VEP, not just flagged ones.
@@ -810,7 +827,7 @@ IMPORTANT: Generate alerts in the `alerts` field for issues needing attention. E
   * "deadline_violation" - freeze deadlines missed/approaching
   * "activity_issue" - stale/inactive VEPs
   * "compliance_issue" - missing labels, approvals, docs
-  * "exception_required" - needs exception for post-freeze work
+  * "exception_required" - Code-Freeze-blocked impl PR needs a merge route or an exception
   * "general_risk" - cross-domain or urgent blockers
 - severity: "low", "medium", "high", "critical"
 - vep_id: the tracking_issue_id (GitHub issue number, e.g. 181)

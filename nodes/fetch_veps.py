@@ -9,6 +9,12 @@ the tracker body, plus the pending-ask (ping) detection on the tracker
 comments. Owner intent for a release often lives only in those comments, and
 the audit showed treating every board item as committed work produces false
 alarms.
+
+Also computes the Code-Freeze merge policy in code: during the freeze
+window (Code Freeze to the schedule's Code Thaw) only impl PRs on a merge
+route may merge - approved-vep or a critical bugfix - so the window
+(schedule phase math) and each open impl PR's route (labels) are facts the
+analysis reads instead of guessing.
 """
 
 import re
@@ -35,6 +41,7 @@ from state import (
     VEPInfo,
     VEPMilestone,
     VEPPing,
+    VEPPostFreeze,
     VEPState,
 )
 
@@ -598,6 +605,76 @@ def _owner_silent_via_change_request(
                     and (conversation.get("waiting_days") or 0) >= threshold):
                 return True
     return False
+
+
+def _in_code_freeze(release_deadlines: dict[str, Any] | None, now: datetime) -> bool:
+    """True inside the Code Freeze window [Code Freeze, Code Thaw).
+
+    The schedule's Code Thaw row ends the freeze ("merging rules back to
+    normal"). A missing or unparsable thaw date leaves the window's end
+    unknown - the conservative reading keeps the policy out of effect
+    instead of extending the freeze on a guess, and the raw schedule dates
+    still reach the analysis, so a real freeze is not invisible."""
+    deadlines = release_deadlines or {}
+    cf_value = deadlines.get("code_freeze")
+    thaw_value = deadlines.get("code_thaw")
+    if not cf_value or not thaw_value:
+        return False
+    try:
+        cf_date = date.fromisoformat(str(cf_value)[:10])
+        thaw_date = date.fromisoformat(str(thaw_value)[:10])
+    except ValueError:
+        return False
+    return cf_date <= now.date() < thaw_date
+
+
+# The freeze merge routes besides approved-vep: a critical bugfix, per the
+# schedule's freeze rule (kind/bug or kind/flake together with
+# priority/critical-urgent).
+_BUGFIX_KIND_LABELS = ("kind/bug", "kind/flake")
+_CRITICAL_PRIORITY_LABEL = "priority/critical-urgent"
+
+
+def _freeze_merge_eligible(labels: list[str]) -> bool:
+    """True when a PR may merge during the Code Freeze window: it
+    implements an approved VEP (approved-vep) or is a critical bugfix."""
+    label_set = set(labels)
+    if "approved-vep" in label_set:
+        return True
+    return (_CRITICAL_PRIORITY_LABEL in label_set
+            and any(kind in label_set for kind in _BUGFIX_KIND_LABELS))
+
+
+def _apply_post_freeze_policy(
+    vep: VEPInfo,
+    release_deadlines: dict[str, Any] | None,
+    now: datetime | None = None,
+) -> None:
+    """Compute the Code-Freeze merge policy for a VEP's impl PRs.
+
+    kubevirt's freeze is selective and bounded (Code Freeze to Code Thaw):
+    during it only impl PRs on a merge route may merge, so an open impl PR
+    on a route is awaiting merge - never incomplete, stale by freeze
+    standards, or lacking an exception. The window comes from the schedule
+    and the route from the PR labels, both code-computed so the analysis
+    cannot guess them. Exception grants are not computable from labels, so
+    a route-less PR lands in merge_blocked and the exception check stays
+    with the analysis. Only open PRs classify - a merged PR is done either
+    way.
+    """
+    now = now or datetime.now(UTC)
+    in_code_freeze = _in_code_freeze(release_deadlines, now)
+    eligible: list[int] = []
+    blocked: list[int] = []
+    if in_code_freeze:
+        for pr in vep.implementation_prs or []:
+            if (pr.state or "").lower() != "open":
+                continue
+            target = eligible if _freeze_merge_eligible(pr.labels or []) else blocked
+            target.append(pr.number)
+    vep.post_freeze = VEPPostFreeze(
+        in_code_freeze=in_code_freeze, merge_eligible_impl_prs=eligible,
+        merge_blocked_impl_prs=blocked)
 
 
 def _owner_logins(vep: VEPInfo) -> set[str]:
@@ -1227,6 +1304,7 @@ def fetch_veps_node(state: VEPState) -> Any:
         )
         _apply_tracker_scope_signals(
             vep_info, current_release, boundary, open_proposals, release_deadlines)
+        _apply_post_freeze_policy(vep_info, release_deadlines)
         scope_counts[vep_info.scope] = scope_counts.get(vep_info.scope, 0) + 1
         if vep_info.pending_ping is not None:
             log(f"VEP {vep_info.name}: pending ask by {vep_info.pending_ping.asked_by} "

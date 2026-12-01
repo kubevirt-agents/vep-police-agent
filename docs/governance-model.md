@@ -47,7 +47,7 @@ urgent at 90% through Implementation than at 10%.
 | Impl, just started | no impl PRs yet | (none — normal) |
 | Impl, mid | impl PRs open & progressing | impl PR open but silent for weeks; changes-requested unaddressed |
 | Impl, near Code Freeze | bulk merged; only small backportable bugfix left | 0 impl PRs; core parts never opened; partial coverage of promised criteria |
-| Stabilization | impl merged; docs/tests landing | impl unmerged (won't make it); no exception requested |
+| Stabilization | impl merged or on a freeze merge route and awaiting merge; docs/tests landing | impl open without a freeze merge route (won't make it); no exception requested |
 | Any | reviews addressed, activity recent | stale / going-nowhere; negative reviewer sentiment |
 
 ### Already-designed and landed work
@@ -121,7 +121,13 @@ exceptions). Flag violations as attention items:
 - **VEP template complete** (no unfilled required sections).
 - **Release sign-off** checklist satisfied for the target stage.
 - Stage duration guidance (warn only): Alpha ≤ 1–2 releases, Beta ≤ 1–3.
-- Post-freeze work needs an **exception** requested via the kubevirt-dev list.
+- During the Code Freeze window (Code Freeze to **Code Thaw**, when merging
+  rules return to normal) only impl PRs on a merge route may merge:
+  **approved-vep**, a critical bugfix (**kind/bug** or **kind/flake** with
+  **priority/critical-urgent**), or a granted freeze exception. An open impl
+  PR on a route is **awaiting merge** - not incomplete and not lacking an
+  exception. Any other post-freeze work needs an **exception** requested via
+  the kubevirt-dev list.
 
 ## Attribution rules (context for reasoning)
 

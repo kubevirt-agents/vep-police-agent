@@ -27,7 +27,14 @@ import nodes.check_exceptions as check_exceptions_module
 import nodes.fetch_veps as fetch_veps_module
 from services.indexer import derive_pr_conversation_signals
 from services.response_models import AnalyzeAttentionResponse, FetchResponse
-from state import PRInfo, VEPActivity, VEPCompliance, VEPInfo, VEPMilestone
+from state import (
+    PRInfo,
+    VEPActivity,
+    VEPCompliance,
+    VEPInfo,
+    VEPMilestone,
+    VEPPostFreeze,
+)
 
 # The incident window: 2026-10-23 08:00 UTC, two days after the v1.10 Code
 # Freeze and five days before its Code Thaw, the PR still open and
@@ -104,7 +111,6 @@ def _conversation_payload(labels, timeline):
 
 
 def _policy(in_code_freeze, eligible, blocked):
-    from state import VEPPostFreeze
     return VEPPostFreeze(in_code_freeze=in_code_freeze,
                          merge_eligible_impl_prs=eligible,
                          merge_blocked_impl_prs=blocked)
@@ -175,7 +181,7 @@ def test_approved_vep_label_time_comes_from_the_latest_timeline_event():
 
     # The 05-05 application was followed by removal and a 09-15 re-addition -
     # the re-addition is when the current label started.
-    assert signals["approved_vep_labeled_at"] == "2026-09-15T15:25:07Z"
+    assert signals["approved_vep_labeled_at"] == "2026-09-15T15:25:07+00:00"
 
 
 def test_approved_vep_label_time_does_not_survive_removal_without_readd():

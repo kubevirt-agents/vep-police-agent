@@ -375,7 +375,8 @@ def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> di
       - later COMMENTED reviews by the same reviewer do not clear it.
     - changes_requested_unaddressed: a standing change request with no newer
       commit push (the author has not reacted yet).
-    - Draft state, labels, blocking labels, lgtm/approved label presence.
+    - Draft state, labels, blocking labels, lgtm/approved label presence, and
+      when the approved-vep label was last applied (timeline label event).
     - waiting_on (author | reviewers | approver | None), waiting_reason and
       waiting_days (see _waiting_state): whose turn it is and since when -
       the awaiting-review/re-review waits count from the first author push
@@ -550,6 +551,17 @@ def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> di
     else:
         waiting_on, waiting_reason, waiting_days = None, None, None
 
+    # When the approved-vep label was (last) applied - the freeze merge
+    # eligibility starts at that event, and prow may re-apply it after a
+    # removal. Only meaningful while the label is on: a removal without a
+    # later re-add leaves the event stale, so the current labels gate it.
+    approved_vep_event = (
+        _latest_label_event(label_events, "approved-vep")
+        if "approved-vep" in labels else None
+    )
+    approved_vep_labeled_at = (
+        approved_vep_event["at"].isoformat() if approved_vep_event else None)
+
     recent_comments = [
         {"author": login, "created_at": at.isoformat(), "body": body[:200]}
         for at, login, body in human_comments[-5:]
@@ -571,6 +583,7 @@ def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> di
         "blocking_labels": blocking_labels,
         "has_lgtm": has_lgtm,
         "has_approved": has_approved,
+        "approved_vep_labeled_at": approved_vep_labeled_at,
         "commit_count": commit_count,
         "waiting_on": waiting_on,
         "waiting_reason": waiting_reason,
@@ -3380,6 +3393,8 @@ def compute_release_phase(release_info: dict) -> tuple[str, dict[str, str | None
     Parses the schedule_content markdown to find key dates:
     - Enhancement Freeze (EF)
     - Code Freeze (CF)
+    - Code Thaw (the end of the freeze window, when merging rules return
+      to normal)
     - Release date
 
     Returns:
@@ -3397,6 +3412,7 @@ def compute_release_phase(release_info: dict) -> tuple[str, dict[str, str | None
     dates = {
         "enhancement_freeze": None,
         "code_freeze": None,
+        "code_thaw": None,
         "ga": None,
     }
     earliest_schedule_date = None
@@ -3437,6 +3453,17 @@ def compute_release_phase(release_info: dict) -> tuple[str, dict[str, str | None
         if not dates["code_freeze"] and any(pattern in line_lower for pattern in code_freeze_patterns):
             dates["code_freeze"] = date_obj
             log(f"Matched Code Freeze: {date_obj} on line: {line_clean[:100]}", node="indexer", level="DEBUG")
+
+        # Match code thaw (the end of the freeze window - merging rules
+        # return to normal) with fallback patterns
+        code_thaw_patterns = [
+            "kubevirt code thaw",
+            "code thaw",
+            "code_thaw"
+        ]
+        if not dates["code_thaw"] and any(pattern in line_lower for pattern in code_thaw_patterns):
+            dates["code_thaw"] = date_obj
+            log(f"Matched Code Thaw: {date_obj} on line: {line_clean[:100]}", node="indexer", level="DEBUG")
 
         # Match GA/release with multiple patterns (fallback mechanism)
         ga_patterns = [

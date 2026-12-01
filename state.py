@@ -129,9 +129,9 @@ class PRInfo(BaseModel):
     # reviews, approved_count, changes_requested_count, changes_requested_unaddressed,
     # unaddressed_by, last_comment_author, last_comment_date,
     # days_since_last_human_activity, last_commit_pushed_at, is_draft, labels,
-    # blocking_labels, has_lgtm, has_approved, commit_count, waiting_on,
-    # waiting_reason, waiting_days, days_since_author_activity,
-    # recent_comments. Empty dict if not enriched.
+    # blocking_labels, has_lgtm, has_approved, approved_vep_labeled_at,
+    # commit_count, waiting_on, waiting_reason, waiting_days,
+    # days_since_author_activity, recent_comments. Empty dict if not enriched.
     conversation: dict[str, Any] = Field(default_factory=dict)
 
     # Full GitHub API response stored here for reference
@@ -161,6 +161,24 @@ class IssueInfo(BaseModel):
 
     class Config:
         extra = "allow"  # Allow extra fields from GitHub API
+
+class VEPPostFreeze(BaseModel):
+    """The Code-Freeze merge policy for a VEP's implementation PRs.
+
+    kubevirt's freeze is selective and bounded: during the Code Freeze
+    window (Code Freeze to Code Thaw, when merging rules return to normal)
+    only impl PRs on a merge route - approved-vep, a critical bugfix
+    (kind/bug or kind/flake with priority/critical-urgent) or a granted
+    freeze exception - may merge, so an open impl PR on a route is awaiting
+    merge - not incomplete and not lacking an exception. Computed in code
+    from the release schedule and PR labels, never guessed by the LLM. None
+    on a VEP restored from an older state cache means the fact was not
+    computed.
+    """
+    in_code_freeze: bool = False  # Inside the [Code Freeze, Code Thaw) window (False when unknown)
+    merge_eligible_impl_prs: list[int] = []  # Open impl PRs on a freeze merge route
+    merge_blocked_impl_prs: list[int] = []  # Open impl PRs without one, not mergeable while frozen
+
 
 class VEPContext(BaseModel):
     """Raw context data fetched by monitoring nodes.
@@ -226,6 +244,10 @@ class VEPInfo(BaseModel):
     # Attention ceiling for a silent owner: "needs_attention" only inside the
     # three-weeks-before-a-freeze window, else "watch". None when not silent.
     owner_silent_band: Literal['watch', 'needs_attention'] | None = None
+
+    # Code-Freeze merge policy for the implementation PRs (see
+    # VEPPostFreeze), computed in code at discovery time.
+    post_freeze: VEPPostFreeze | None = None
 
 
     # Flexible extensions - structure varies, so Dict allows flexibility
