@@ -28,10 +28,14 @@ from config.config import (
     ENHANCEMENTS_APPROVER_LOGINS,
     KNOWN_SIGS,
 )
-from nodes.analyze_combined import classify_prs_by_release
 from services.attribution import resolve_index_ownership
 from services.indexer import _parse_iso_datetime, create_indexed_context, is_bot_login
-from services.release_membership import ReleaseBoundary, release_boundary
+from services.release_membership import (
+    ReleaseBoundary,
+    classify_prs_by_release,
+    release_boundary,
+)
+from services.urgency import days_to_next_freeze as _days_to_next_freeze
 from services.utils import log
 from state import (
     PRInfo,
@@ -531,26 +535,6 @@ def _compute_scope(
                           "names this release")
 
 
-def _days_to_next_freeze(release_deadlines: dict[str, Any] | None, now: datetime) -> int | None:
-    """Days until the nearest future freeze (VEP or Code), None unknown."""
-    if not release_deadlines:
-        return None
-    freezes: list[date] = []
-    for key in ("enhancement_freeze", "code_freeze"):
-        value = release_deadlines.get(key)
-        if not value:
-            continue
-        try:
-            freeze_date = date.fromisoformat(str(value)[:10])
-        except ValueError:
-            continue
-        if freeze_date >= now.date():
-            freezes.append(freeze_date)
-    if not freezes:
-        return None
-    return (min(freezes) - now.date()).days
-
-
 def _owner_silence_threshold(release_deadlines: dict[str, Any] | None, now: datetime) -> int:
     """Days of unanswered ask that mark an owner silent: 14 normally, 7 when
     within three weeks of a freeze."""
@@ -724,6 +708,28 @@ def _apply_tracker_scope_signals(
         or _owner_silent_via_change_request(vep, release_deadlines, now)
     )
     vep.owner_silent_band = _owner_silent_band(vep.owner_silent, release_deadlines, now)
+
+
+def _carry_previous_attention(existing_veps: list, discovered_veps: list) -> None:
+    """Thread the previous cycle's computed level and LLM move onto the
+    rebuilt VEPs as code-only memory.
+
+    The analysis reads it for the move-hysteresis check (a move sticks
+    only when it repeats on an unchanged computed level), and the payload
+    builder strips the whole analysis dict, so it never reaches the LLM.
+    """
+    prior_by_id: dict[int, dict[str, Any]] = {}
+    for vep in existing_veps:
+        attention = (getattr(vep, "analysis", None) or {}).get("attention") or {}
+        if attention.get("computed_level") or attention.get("level_move"):
+            prior_by_id[vep.tracking_issue_id] = {
+                "computed_level": attention.get("computed_level"),
+                "level_move": attention.get("level_move"),
+            }
+    for vep_info in discovered_veps:
+        previous = prior_by_id.get(vep_info.tracking_issue_id)
+        if previous:
+            vep_info.analysis = {"previous_attention": previous}
 
 
 def _filter_veps(discovered_veps: list, vep_filter: list[str]) -> list:
@@ -1237,7 +1243,7 @@ def fetch_veps_node(state: VEPState) -> Any:
                     state=pr_state,
                     created_at=created,
                     updated_at=updated,
-                    author="unknown",
+                    author=pr_data.get("author") or "unknown",
                     merged_at=merged_at,
                     labels=[l for l in (pr_data.get("labels") or []) if isinstance(l, str)],
                     is_draft=bool(pr_data.get("is_draft")),
@@ -1319,6 +1325,9 @@ def fetch_veps_node(state: VEPState) -> Any:
     vep_filter = state.get("vep_filter") or []
     if vep_filter:
         discovered_veps = _filter_veps(discovered_veps, vep_filter)
+
+    # Thread the previous cycle's level memory onto the rebuilt VEPs.
+    _carry_previous_attention(existing_veps, discovered_veps)
 
     # Log summary
     log("="*80, node="fetch_veps")

@@ -370,6 +370,7 @@ query($query: String!, $cursor: String) {
         mergedAt
         createdAt
         updatedAt
+        author { login }
         labels(first: 20) { nodes { name } }
         baseRefName
       }

@@ -385,7 +385,8 @@ def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> di
     - Human activity: last comment/review author + date and days since, with
       bots and slash-command-only bodies excluded; days since the author's
       own last action (push or human comment/review); recent human comments
-      with (truncated) bodies.
+      with (truncated) bodies. The PR author's own login, so consumers can
+      tell the author's events from maintainer engagement.
 
     Args:
         payload: Raw `pullRequest` payload dict (possibly empty/partial).
@@ -568,6 +569,7 @@ def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> di
     ]
 
     return {
+        "author": author,
         "reviews": reviews,
         "approved_count": approved_count,
         "changes_requested_count": changes_requested_count,
@@ -1852,6 +1854,7 @@ def _enh_pr_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
         "html_url": node.get("url"),
         "created_at": node.get("createdAt"),
         "updated_at": node.get("updatedAt"),
+        "author": (node.get("author") or {}).get("login"),
         "vep_issue_number": candidates[0] if candidates else None,
         "vep_issue_candidates": candidates,
         "review_count": None,  # Populated by conversation enrichment for candidates
@@ -2137,6 +2140,7 @@ def _search_kubevirt_prs_referencing_veps(completeness: list[str] | None = None)
                     "html_url": item.get("url", ""),
                     "created_at": item.get("createdAt"),
                     "updated_at": item.get("updatedAt"),
+                    "author": (item.get("author") or {}).get("login"),
                     "body_preview": body[:500] if body else "",
                     "vep_issue_number": vep_issue_num,
                     "vep_issue_candidates": candidates,

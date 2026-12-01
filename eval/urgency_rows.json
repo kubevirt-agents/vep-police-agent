@@ -1,0 +1,100 @@
+{
+  "comment": "Eval-only VEP-to-row mapping for the urgency rubric (plan item 6 dev-set examples). Never enters anything the agent reads - the deterministic level in services/urgency.py is a function of facts, never of this table. Used when tuning to see which rubric row each labelled VEP belongs to.",
+  "rows": {
+    "design_red_no_proposal_inactive": {
+      "level": "RED",
+      "row": "Design: no proposal for the targeted stage, owner inactive 21+ days, past half the phase",
+      "veps": [160, 165, 418, 465, 199]
+    },
+    "design_red_reviewer_no_response": {
+      "level": "RED",
+      "row": "Design: proposal waiting on reviewers, no maintainer engagement for four weeks (Addendum-5 override of the plan's 21-day row)",
+      "veps": [383, 389, 422, 455, 338, 489]
+    },
+    "design_red_contested_llm_plus_one": {
+      "level": "RED",
+      "row": "Direction contested (LLM +1 only): approver or SIG objection with no revision addressing it",
+      "veps": [82, 41]
+    },
+    "design_yellow_no_proposal_owner_active": {
+      "level": "YELLOW",
+      "row": "Design: no proposal for the targeted stage yet, owner active",
+      "veps": [321, 41]
+    },
+    "design_yellow_undeclared_open": {
+      "level": "YELLOW",
+      "row": "Design: UNDECLARED with something open (unanswered ping, open PR, pending decision, Alpha for more than 2 releases)",
+      "veps": [10, 45, 69, 80, 97, 108, 115, 118, 144, 161, 254, 259, 266, 362, 525]
+    },
+    "design_yellow_reviewer_wait": {
+      "level": "YELLOW",
+      "row": "Design: proposal waiting on reviewers 7-21 days",
+      "veps": [31, 172, 246, 248, 285, 507]
+    },
+    "design_yellow_only_approval": {
+      "level": "YELLOW",
+      "row": "Design: only the final approval remains",
+      "veps": [419]
+    },
+    "design_yellow_author_turn": {
+      "level": "YELLOW",
+      "row": "Design: proposal is the author's to advance (draft, hold, unaddressed change request, DCO)",
+      "veps": [152, 471, 492, 300]
+    },
+    "design_yellow_stage_gap": {
+      "level": "YELLOW",
+      "row": "Design: stage gap, or a second attempt after a revert",
+      "veps": [24, 183, 371]
+    },
+    "design_yellow_approved_impl_blocked": {
+      "level": "YELLOW",
+      "row": "Design: design approved, implementation blocked",
+      "veps": [379, 416]
+    },
+    "design_green_healthy": {
+      "level": "GREEN",
+      "row": "Design: design approved and progressing, proposal young, or progressing with a named next step",
+      "veps": [287, 392, 401, 342, 434, 538, 207, 21, 111]
+    },
+    "design_green_undeclared_nothing_open": {
+      "level": "GREEN",
+      "row": "Design: UNDECLARED with nothing open",
+      "veps": [76, 90]
+    },
+    "design_green_out": {
+      "level": "GREEN",
+      "row": "OUT of scope, release team to remove from the board",
+      "veps": [17, 129, 192, 222, 312, 106, 141, 156]
+    },
+    "implementation_red_no_impl_late": {
+      "level": "RED",
+      "row": "Implementation: no impl PRs from 60% of the phase",
+      "veps": []
+    },
+    "implementation_red_author_blocked_near_cf": {
+      "level": "RED",
+      "row": "Implementation: blocked on the author 14+ days within 30 days of Code Freeze",
+      "veps": []
+    },
+    "implementation_red_missed_ef": {
+      "level": "RED",
+      "row": "Implementation: impl active on a design that missed VEP Freeze",
+      "veps": []
+    },
+    "implementation_yellow_next_actor": {
+      "level": "YELLOW",
+      "row": "Implementation: open impl PRs with a named next actor",
+      "veps": []
+    },
+    "freeze_red_no_route": {
+      "level": "RED",
+      "row": "Freeze window: open impl PR without a merge route and without an exception",
+      "veps": []
+    },
+    "freeze_yellow_awaiting_merge": {
+      "level": "YELLOW",
+      "row": "Freeze window: approved-vep PR waiting to merge",
+      "veps": []
+    }
+  }
+}

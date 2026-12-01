@@ -126,7 +126,7 @@ class PRInfo(BaseModel):
     is_draft: bool = False
 
     # Grounded conversation signals (see services.indexer.derive_pr_conversation_signals):
-    # reviews, approved_count, changes_requested_count, changes_requested_unaddressed,
+    # author, reviews, approved_count, changes_requested_count, changes_requested_unaddressed,
     # unaddressed_by, last_comment_author, last_comment_date,
     # days_since_last_human_activity, last_commit_pushed_at, is_draft, labels,
     # blocking_labels, has_lgtm, has_approved, approved_vep_labeled_at,
