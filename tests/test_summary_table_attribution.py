@@ -10,6 +10,13 @@ show after the WS1 fix:
   - VEP 371  gets the reciprocated impl PRs #18726/#18841
   - VEP 349  keeps the impl PRs that self-declare it (#18727-31), flagged as
     conflicts (PR-wins-on-unreciprocated-conflict decision)
+
+The attribution v2 cases reconstruct the real shapes behind the remaining
+dev-set misses: a proposal PR listed only by its tracker (enh#527 on VEP 416),
+an impl PR whose keyword declaration points at a kubevirt PR number while its
+title carries the real tracker (kubevirt/kubevirt#20041 on VEP 265), a Post GA
+cleanup listing (VEP 118), a Code PRs section disclaimed as related work
+(VEP 371), and a PR declaring a real off-board tracker (kubevirt/kubevirt#18727).
 """
 
 from types import SimpleNamespace
@@ -28,17 +35,20 @@ def _enh_pr(number, vep_issue_number):
             "state": "open", "merged_at": None}
 
 
-def _kv_pr(number, self_ref):
-    return {
+def _kv_pr(number, self_ref, candidates=None, title=None):
+    pr = {
         "number": number,
         "vep_issue_number": self_ref,
         "state": "open",
         "merged_at": None,
         "base_ref": "main",
         "url": f"https://github.com/kubevirt/kubevirt/pull/{number}",
-        "title": f"kubevirt PR {number}",
+        "title": title or f"kubevirt PR {number}",
         "body_preview": "",
     }
+    if candidates is not None:
+        pr["vep_issue_candidates"] = candidates
+    return pr
 
 
 def _kv_url(number):
@@ -84,6 +94,55 @@ def _build_context():
 def _rows_by_vep(veps):
     rows = build_vep_summary_table(veps, indexed_context=_build_context())
     return {r["vep_number"]: r for r in rows}
+
+
+def _rows(veps, context, fetcher=None):
+    rows = build_vep_summary_table(veps, indexed_context=context, pr_metadata_fetcher=fetcher)
+    return {r["vep_number"]: r for r in rows}
+
+
+def _context(**overrides):
+    context = {
+        "enhancements_prs": [],
+        "prs_index": [],
+        "issues_index": [],
+        "cycle_start_date": "2026-06-24",
+        "release_deadlines": {},
+        "current_release": "v1.10",
+    }
+    context.update(overrides)
+    return context
+
+
+TRACKER_118_POST_GA_BODY = (
+    "**Timeline**:\n"
+    "* [] GA ()\n"
+    "    * [] ImageVolumeWithDigest is GAed in Kubernetes on the latest 3 versions\n"
+    "* [] Post GA ()\n"
+    "    * [] Once it is safe remove all noop init containers and old workaround code.\n"
+    "    * remove: https://github.com/kubevirt/kubevirt/pull/18715\n"
+)
+
+TRACKER_371_DISCLAIMED_BODY = (
+    "* [ ] Beta v1.11.0\n"
+    "  * [ ] Code PRs:\n"
+    "    * Merged after v1.10.0:\n"
+    "      * [x] https://github.com/kubevirt/kubevirt/pull/18728\n"
+    "      * [x] https://github.com/kubevirt/kubevirt/pull/19707\n"
+    "    * Open against `main`, adding integration tests or framework capabilities "
+    "(checked 2026-11-25; inclusion here tracks related work and does not establish beta scope):\n"
+    "      * [ ] https://github.com/kubevirt/kubevirt/pull/20064\n"
+    "      * [ ] https://github.com/kubevirt/kubevirt/pull/18727\n"
+)
+
+TRACKER_416_BODY = (
+    "* [X] Alpha\n"
+    "  * [X] VEP PRs:\n"
+    "    * https://github.com/kubevirt/enhancements/pull/417\n"
+    "    * https://github.com/kubevirt/enhancements/pull/527\n"
+    "  * [X] Code PRs:\n"
+    "    * https://github.com/kubevirt/kubevirt/pull/18750\n"
+)
 
 
 def _numbers(prs):
@@ -325,3 +384,129 @@ def test_tracker_body_comes_from_the_board_query(board_key):
     assert 27182 not in _numbers(rows[970]["impl_prs"])
     # Board-only body attributes when the issue index has no entry.
     assert 16180 in _numbers(rows[971]["impl_prs"])
+
+
+def test_tracker_listed_proposal_pr_without_self_ref_is_owned():
+    """Real VEP 416 / enh#527: the proposal PR's template is unfilled, the
+    tracker lists it under its Alpha VEP PRs. A tracker listing with nothing
+    competing owns the PR; a pre-cycle merged listing (417) is still dropped
+    by the proposal cycle filter."""
+    context = _context(
+        enhancements_prs=[
+            # enh#527: open, declares nothing (unfilled template).
+            _enh_pr(527, None),
+            # enh#417: the long-merged original Alpha proposal.
+            {"number": 417, "vep_issue_number": None, "state": "closed",
+             "merged_at": "2026-01-02T00:00:00Z"},
+        ],
+        issues_index=[{"number": 416, "body": TRACKER_416_BODY}],
+    )
+    rows = _rows([_vep(416, "vep-0416", "VEP 416")], context)
+    assert _numbers(rows[416]["proposal_prs"]) == {527}
+
+
+def test_impl_pr_garbage_declaration_falls_through_to_title_candidate():
+    """Real VEP 265 / kubevirt/kubevirt#20041: the body's "VEP tracking issue"
+    line points at a kubevirt PR number, the title carries tracker 265. The
+    first candidate naming a real tracker issue wins, so the PR is attributed
+    to 265 even though the tracker does not list it."""
+    context = _context(
+        prs_index=[
+            _kv_pr(
+                20041,
+                17685,
+                candidates=[17685, 265],
+                title="VEP-265: tests: increase VMI test memory to 512Mi on ppc64le Arch",
+            ),
+            _kv_pr(19189, 265),
+        ],
+        # The known tracker-issue set comes from the issue index (plus board
+        # keys): 265 is a real tracker, 17685 is a kubevirt PR number.
+        issues_index=[{"number": 265, "body": "ppc64le support"}, {"number": 19189, "body": ""}],
+    )
+    rows = _rows([_vep(265, "vep-0265", "VEP 265")], context)
+    assert _numbers(rows[265]["impl_prs"]) == {19189, 20041}
+
+
+def test_post_ga_cleanup_pr_is_related_not_implementation():
+    """Real VEP 118 / kubevirt/kubevirt#18715: listed only under the tracker's
+    "Post GA ... remove:" line. It must not appear as an impl PR, but stays
+    visible as a related PR the tracker links."""
+    context = _context(
+        prs_index=[_kv_pr(18715, None)],
+        issues_index=[{"number": 118, "body": TRACKER_118_POST_GA_BODY}],
+    )
+    rows = _rows([_vep(118, "vep-0118", "VEP 118")], context)
+    assert _numbers(rows[118]["impl_prs"]) == set()
+    assert _numbers(rows[118]["related_impl_prs"]) == {18715}
+
+
+def test_disclaimed_code_prs_section_keeps_only_self_declaring_prs():
+    """Real VEP 371: the Beta Code PRs section disclaims its own list as
+    tracking related work. Only PRs that declare the tracker themselves are
+    implementation PRs; the disclaimed and off-board-declaring ones surface
+    as related."""
+    context = _context(
+        prs_index=[
+            _kv_pr(18728, 371),                                        # declares 371, listed
+            _kv_pr(19784, 371),                                        # declares 371, not listed
+            _kv_pr(20064, 371),                                        # declares 371, disclaimed list
+            _kv_pr(19707, None),                                       # listed, declares nothing
+            _kv_pr(18727, 349, candidates=[349]),                      # declares off-board 349
+        ],
+        issues_index=[
+            {"number": 371, "body": TRACKER_371_DISCLAIMED_BODY},
+            {"number": 349, "body": "no PRs listed"},
+        ],
+    )
+    rows = _rows([_vep(371, "vep-0371", "VEP 371")], context)
+    assert _numbers(rows[371]["impl_prs"]) == {18728, 19784, 20064}
+    assert _numbers(rows[371]["related_impl_prs"]) == {19707, 18727}
+    # 349 is a real tracker but not a board VEP: the PR declaring it is not
+    # owned by 371 and has no row of its own.
+    assert 349 not in rows
+
+
+def test_off_board_declaring_pr_not_owned_by_enumerating_vep():
+    """Real VEP 371 / kubevirt/kubevirt#18727 in a disclaimer-free listing:
+    the PR declares tracker 349 (a real issue, not on this board). It is
+    related to the enumerating tracker, never owned by it."""
+    body = "  * [ ] Code PRs:\n    * https://github.com/kubevirt/kubevirt/pull/18727\n"
+    context = _context(
+        prs_index=[_kv_pr(18727, 349, candidates=[349])],
+        issues_index=[{"number": 371, "body": body}, {"number": 349, "body": "no PRs"}],
+    )
+    rows = _rows([_vep(371, "vep-0371", "VEP 371")], context)
+    assert _numbers(rows[371]["impl_prs"]) == set()
+    assert _numbers(rows[371]["related_impl_prs"]) == {18727}
+
+
+def test_previous_release_impl_prs_are_not_related():
+    """Real VEP 69 shape: the tracker's Beta (v1.7) stage lists six
+    long-merged Code PRs. They are the tracker's own previous-release work -
+    dropped from Impl PRs by the cycle filter, not cross-references - so they
+    must not surface as related. Related means the tracker links the PR but
+    the ownership resolution does not place it on the tracker."""
+    body = (
+        "* [x] Alpha (Done)\n"
+        "* [x] Beta (v1.7)\n"
+        "  * [x] VEP PRs:\n"
+        "           https://github.com/kubevirt/enhancements/pull/70\n"
+        "  * [x] Code PRs:\n"
+        "           https://github.com/kubevirt/kubevirt/pull/15123\n"
+        "           https://github.com/kubevirt/kubevirt/pull/15503\n"
+        "* [ ] GA (v1.10)\n"
+        "  * [ ] Code PRs:\n"
+        "    * https://github.com/kubevirt/kubevirt/pull/20999\n"
+    )
+    context = _context(
+        prs_index=[
+            {**_kv_pr(15123, None), "state": "closed", "merged_at": "2026-01-05T00:00:00Z"},
+            {**_kv_pr(15503, None), "state": "closed", "merged_at": "2026-01-20T00:00:00Z"},
+            _kv_pr(20999, 69),
+        ],
+        issues_index=[{"number": 69, "body": body}],
+    )
+    rows = _rows([_vep(69, "vep-0069", "VEP 69")], context)
+    assert _numbers(rows[69]["impl_prs"]) == {20999}
+    assert _numbers(rows[69]["related_impl_prs"]) == set()

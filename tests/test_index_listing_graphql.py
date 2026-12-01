@@ -155,6 +155,29 @@ class TestEnhancementsPrsListing:
         assert len(signals) == 1
         assert "1 of 358" in signals[0]
 
+    def test_stores_all_tracker_candidates_and_flags_title_disagreement(self, monkeypatch):
+        # Real enh#490 shape: the body declares tracker #489 while the title
+        # carries a typo'd number. Every candidate is stored so the ownership
+        # resolution can keep the first one naming a real tracker issue, and
+        # the title/body disagreement is logged as a hygiene warning. The
+        # hygiene assert runs first so a missing candidates key cannot mask
+        # the behavioral red.
+        _forbid_mcp(monkeypatch)
+        pr = _gql_pr(490, title="VEP-389: Disk serials", body="**Tracking issue**: #489\n")
+        _stub_graphql(monkeypatch, prs={"nodes": [pr], "totalCount": 1})
+        warnings: list[str] = []
+        real_log = indexer.log
+        monkeypatch.setattr(
+            indexer, "log",
+            lambda msg, **kw: (warnings.append(msg), real_log(msg, **kw))[1],
+        )
+
+        prs = indexer.index_enhancements_prs(days_back=None, fetch_reviews=False)
+
+        assert any("hygiene" in w.lower() and "#490" in w for w in warnings), warnings
+        assert prs[0]["vep_issue_number"] == 489
+        assert prs[0]["vep_issue_candidates"] == [489, 389]
+
 
 class TestKubevirtPrSearch:
     def test_uses_graphql_and_carries_real_merged_at(self, monkeypatch):

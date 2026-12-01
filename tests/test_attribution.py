@@ -2,7 +2,8 @@
 
 Fixtures are grounded in real kubevirt/enhancements + kubevirt/kubevirt data
 (the VEP 25 / 25.1 / 25.2 family and the VEP 349 vs 371 impl-PR cluster) that
-drove the WS1 attribution redesign.
+drove the WS1 attribution redesign, plus the section-aware-enumeration
+shapes of the attribution v2 pass.
 """
 
 from services.attribution import (
@@ -177,95 +178,96 @@ class TestParseEnumeratedImplPrs:
         assert parse_enumerated_impl_prs(None) == set()
 
 
-class TestResolveImplOwner:
-    def test_reciprocated(self):
-        # 18726 self-refs 371 and 371 lists it back -> confident.
-        assert resolve_impl_owner(371, {371}) == (371, False)
+class TestSectionAwareEnumeration:
+    """Tracker timelines list PRs under stage checklists; not every listed
+    PR is implementation work of the current cycle. Grounded in the real
+    tracker bodies that motivated each rule."""
 
-    def test_unreciprocated_conflict_pr_wins_and_flags(self):
-        # 18727 self-refs 349 (copy-paste), 371 lists it. Neither reciprocates;
-        # trust the PR's own claim (349) but flag the conflict.
-        assert resolve_impl_owner(349, {371}) == (349, True)
+    def test_post_ga_cleanup_list_is_not_implementation(self):
+        # Real tracker #118 shape: kubevirt/kubevirt#18715 is listed only under
+        # a "Post GA ... remove:" cleanup item - code to delete after GA, not
+        # work implementing the release.
+        body = (
+            "**Timeline**:\n"
+            "* [ ] Alpha\n"
+            "  * [ ] Code PRs:\n"
+            "* [] GA ()\n"
+            "    * [] ImageVolumeWithDigest is GAed in Kubernetes on the latest 3 versions\n"
+            "* [] Post GA ()\n"
+            "    * [] Once it is safe remove all noop init containers and old workaround code.\n"
+            "    * remove: https://github.com/kubevirt/kubevirt/pull/18715\n"
+        )
+        assert parse_enumerated_impl_prs(body) == set()
 
-    def test_pr_only_claim_trusted(self):
-        # 18750 self-refs 25, no issue enumerates it -> 25, no conflict.
-        assert resolve_impl_owner(25, set()) == (25, False)
+    def test_stage_marker_ends_the_post_ga_section(self):
+        body = (
+            "* [ ] Post GA (v1.12.0)\n"
+            "  * remove: https://github.com/kubevirt/kubevirt/pull/111\n"
+            "* [ ] Alpha\n"
+            "  * [ ] Code PRs:\n"
+            "    * https://github.com/kubevirt/kubevirt/pull/222\n"
+        )
+        assert parse_enumerated_impl_prs(body) == {222}
 
-    def test_pr_claim_beats_competing_enumeration(self):
-        # 18750 self-refs 25 even though 25.2 (416) lists it in a stray
-        # checkbox -> stays with 25, flagged.
-        assert resolve_impl_owner(25, {416}) == (25, True)
+    def test_bold_section_header_ends_the_post_ga_section(self):
+        # Real tracker #16 shape: prose after a bold header must not inherit
+        # the Post GA exclusion.
+        body = (
+            "* [ ] Post GA (v1.12.0)\n"
+            "  * remove: https://github.com/kubevirt/kubevirt/pull/111\n"
+            "**Additional context**:\n"
+            "PoC: https://github.com/kubevirt/kubevirt/pull/333\n"
+        )
+        assert parse_enumerated_impl_prs(body) == {333}
 
-    def test_issue_only(self):
-        assert resolve_impl_owner(None, {371}) == (371, False)
+    def test_related_work_disclaimer_scopes_the_whole_prs_section(self):
+        # Real tracker #371 shape: the Beta "Code PRs" section itself says
+        # inclusion "tracks related work and does not establish beta scope".
+        # None of its PRs are owned by enumeration - only a PR's own
+        # declaration attributes it (resolved elsewhere).
+        body = (
+            "* [ ] Beta v1.11.0\n"
+            "  * [ ] VEP PRs:\n"
+            "    * [ ] https://github.com/kubevirt/enhancements/pull/551\n"
+            "  * [ ] Code PRs:\n"
+            "    * Merged after v1.10.0:\n"
+            "      * [x] https://github.com/kubevirt/kubevirt/pull/18728\n"
+            "      * [x] https://github.com/kubevirt/kubevirt/pull/19707\n"
+            "    * Open against `main`, adding integration tests or framework capabilities "
+            "(checked 2026-11-25; inclusion here tracks related work and does not establish beta scope):\n"
+            "      * [ ] https://github.com/kubevirt/kubevirt/pull/20064\n"
+            "      * [ ] https://github.com/kubevirt/kubevirt/pull/18727\n"
+            "  * [ ] Docs PRs:\n"
+            "    * https://github.com/kubevirt/kubevirt/pull/27272\n"
+        )
+        assert parse_enumerated_impl_prs(body) == {27272}
 
-    def test_multiple_issues_no_self_ref_ambiguous(self):
-        assert resolve_impl_owner(None, {371, 349}) == (None, True)
+    def test_child_vep_pr_list_is_not_the_parents_own(self):
+        # Real tracker #82 shape: the children's proposal PRs are listed under
+        # a "Child VEP PRs" sub-list of the parent's Alpha VEP PRs.
+        body = (
+            "* [ ] Alpha\n"
+            "  * [ ] VEP PRs: https://github.com/kubevirt/enhancements/pull/311\n"
+            "    * Child VEP PRs: \n"
+            "      *  https://github.com/kubevirt/enhancements/pull/488\n"
+            "      * https://github.com/kubevirt/enhancements/pull/516\n"
+            "  * [ ] Code PRs:\n"
+            "    * https://github.com/kubevirt/kubevirt/pull/19060\n"
+        )
+        assert parse_enumerated_impl_prs(body) == {19060}
 
-    def test_unlinked(self):
-        assert resolve_impl_owner(None, set()) == (None, False)
+    def test_html_comments_are_dropped(self):
+        body = "x\n<!-- see https://github.com/kubevirt/kubevirt/pull/1234 -->\n"
+        assert parse_enumerated_impl_prs(body) == set()
 
+    def test_plain_url_lists_outside_any_stage_are_kept(self):
+        # Trackers predate the stage template: plain "Impl PRs:" lists with no
+        # stage checklists must enumerate exactly as before.
+        body = (
+            "Design PR: https://github.com/kubevirt/enhancements/pull/348\n"
+            "Impl PRs:\n"
+            "- https://github.com/kubevirt/kubevirt/pull/18726\n"
+            "- https://github.com/kubevirt/kubevirt/pull/18841\n"
+        )
+        assert parse_enumerated_impl_prs(body) == {18726, 18841}
 
-class TestResolveImplPrOwnership:
-    def test_pr_18750_goes_to_vep_25_only(self):
-        # Real-world regression: PR #18750 self-refs VEP 25, but VEP 416's
-        # (25.2) issue body also happens to enumerate it. Both VEP 25 and VEP
-        # 416 must not claim it - only 25 (the self-ref) should.
-        issue_bodies = {
-            25: "no enumeration here",
-            416: "https://github.com/kubevirt/kubevirt/pull/18750",
-        }
-        pr_self_refs = {18750: 25}
-        ownership = resolve_impl_pr_ownership(issue_bodies, pr_self_refs)
-        assert ownership[18750] == (25, True)
-
-    def test_prs_18727_to_18731_go_to_349_only(self):
-        # Real-world regression: issue #371 enumerates 18726-18731, but
-        # 18727-18731 self-ref #349 (copy-paste from a sibling PR template).
-        # Only #349 should own 18727-18731; #371 should keep 18726.
-        issue_bodies = {
-            349: "",
-            371: (
-                "https://github.com/kubevirt/kubevirt/pull/18726\n"
-                "https://github.com/kubevirt/kubevirt/pull/18727\n"
-                "https://github.com/kubevirt/kubevirt/pull/18728\n"
-                "https://github.com/kubevirt/kubevirt/pull/18729\n"
-                "https://github.com/kubevirt/kubevirt/pull/18730\n"
-                "https://github.com/kubevirt/kubevirt/pull/18731\n"
-            ),
-        }
-        pr_self_refs = {
-            18726: 371,
-            18727: 349,
-            18728: 349,
-            18729: 349,
-            18730: 349,
-            18731: 349,
-        }
-        ownership = resolve_impl_pr_ownership(issue_bodies, pr_self_refs)
-        assert ownership[18726] == (371, False)
-        for pr_num in (18727, 18728, 18729, 18730, 18731):
-            assert ownership[pr_num] == (349, True)
-
-    def test_global_map_built_once_each_pr_single_owner(self):
-        # Global sanity check: every PR resolves to at most one owner, even
-        # when several issues enumerate overlapping PR sets.
-        issue_bodies = {
-            1: "https://github.com/kubevirt/kubevirt/pull/100",
-            2: "https://github.com/kubevirt/kubevirt/pull/100\nhttps://github.com/kubevirt/kubevirt/pull/200",
-            3: "https://github.com/kubevirt/kubevirt/pull/200",
-        }
-        ownership = resolve_impl_pr_ownership(issue_bodies, pr_self_refs={})
-        # No self-refs anywhere -> both PRs are ambiguous (2+ enumerating issues).
-        assert ownership[100] == (None, True)
-        assert ownership[200] == (None, True)
-
-    def test_pr_absent_from_both_inputs_not_returned(self):
-        ownership = resolve_impl_pr_ownership({1: ""}, {})
-        assert 999 not in ownership
-
-    def test_self_ref_only_pr_not_enumerated_anywhere(self):
-        # A PR with a self-ref but that no issue body enumerates - trusted
-        # outright, no conflict.
-        ownership = resolve_impl_pr_ownership({25: "", 416: ""}, {18750: 25})
-        assert ownership[18750] == (25, False)
