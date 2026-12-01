@@ -180,6 +180,25 @@ class VEPPostFreeze(BaseModel):
     merge_blocked_impl_prs: list[int] = []  # Open impl PRs without one, not mergeable while frozen
 
 
+class RelatedVEP(BaseModel):
+    """Another VEP linked to this one, found in code at discovery time.
+
+    The evidence lines say how the index links the two (see
+    services.related_veps). The other fields snapshot the related VEP's own
+    code-computed facts at discovery time, so a related VEP outside the
+    analyzed set (off this release's board, or left out of a --veps subset)
+    still has a state line.
+    """
+    tracking_issue_id: int
+    title: str
+    evidence: list[str] = []
+    on_board: bool = False  # On this release's board
+    tracker_state: str = "open"  # Tracking issue state, "open" or "closed"
+    status: str | None = None  # Board Status ("unset" when empty), None off the board
+    scope: str | None = None  # Code-computed scope, None when not computed
+    target_stage: str | None = None  # Resolved target stage, None when not computed
+
+
 class VEPContext(BaseModel):
     """Raw context data fetched by monitoring nodes.
 
@@ -248,6 +267,11 @@ class VEPInfo(BaseModel):
     # Code-Freeze merge policy for the implementation PRs (see
     # VEPPostFreeze), computed in code at discovery time.
     post_freeze: VEPPostFreeze | None = None
+
+    # Other VEPs the index links to this one (sub-issue links, trackers or
+    # proposals naming each other, proposals editing each other's design
+    # directory), computed in code at discovery time.
+    related_veps: list[RelatedVEP] = []
 
 
     # Flexible extensions - structure varies, so Dict allows flexibility

@@ -15,6 +15,10 @@ window (Code Freeze to the schedule's Code Thaw) only impl PRs on a merge
 route may merge - approved-vep or a critical bugfix - so the window
 (schedule phase math) and each open impl PR's route (labels) are facts the
 analysis reads instead of guessing.
+
+Also relates VEPs to each other in code (services.related_veps): a child
+waiting on a stalled parent, or a design shared across trackers, is only
+visible across VEPs.
 """
 
 import re
@@ -28,8 +32,14 @@ from config.config import (
     ENHANCEMENTS_APPROVER_LOGINS,
     KNOWN_SIGS,
 )
-from services.attribution import resolve_index_ownership
+from services.attribution import (
+    extract_tracking_issue,
+    known_tracker_numbers,
+    resolve_index_ownership,
+    resolve_proposal_pr_ownership,
+)
 from services.indexer import _parse_iso_datetime, create_indexed_context, is_bot_login
+from services.related_veps import build_relations
 from services.release_membership import (
     ReleaseBoundary,
     classify_prs_by_release,
@@ -39,6 +49,7 @@ from services.urgency import days_to_next_freeze as _days_to_next_freeze
 from services.utils import log
 from state import (
     PRInfo,
+    RelatedVEP,
     VEPActivity,
     VEPComment,
     VEPCompliance,
@@ -117,6 +128,9 @@ _STAGE_ORDER = {"Alpha": 1, "Beta": 2, "Stable": 3}
 _STAGE_ALIASES = {"ga": "Stable"}
 
 _MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9-]*)")
+# The unnumbered tracker title form ("VEP: <idea>", "VEP - <idea>"):
+# off-template trackers (#309, #457) name no number and carry no label.
+_UNNUMBERED_VEP_TITLE = re.compile(r"VEP\s*[-:]", re.IGNORECASE)
 
 # An ask referring to the release in force without naming its version.
 _GENERIC_RELEASE_RE = re.compile(r"\b(?:this|current|upcoming)\s+(?:release|cycle)\b",
@@ -708,6 +722,85 @@ def _apply_tracker_scope_signals(
         or _owner_silent_via_change_request(vep, release_deadlines, now)
     )
     vep.owner_silent_band = _owner_silent_band(vep.owner_silent, release_deadlines, now)
+
+
+def _attach_related_veps(
+    discovered_veps: list[VEPInfo],
+    board_veps: dict[Any, dict[str, Any]],
+    issues_by_number: dict[int, dict[str, Any]],
+    enhancements_prs: list[dict[str, Any]],
+    known_issue_numbers: set[int],
+) -> None:
+    """Set each VEP's related VEPs, with a snapshot of their own facts.
+
+    Runs after the scope signals, which the snapshot carries, and before the
+    --veps filter, so a related VEP left out of a subset still has a state
+    line. Proposal ownership is resolved over every tracker here, not only
+    this board's, so an off-board VEP's proposal still identifies it - except
+    Removed from Milestone / Complete board items, which are skipped exactly
+    as the summary's ownership path skips them, so an evidence line cannot
+    credit a proposal to a VEP the summary table does not. Only VEP trackers
+    can be related - board items, and off-board issues that carry the
+    tracker label or whose title names its own number or is the unnumbered
+    "VEP: <name>" form - so a discussion issue or another VEP's work item
+    is never shown as one.
+    """
+    board_by_id: dict[int, dict[str, Any]] = {}
+    for key, item in board_veps.items():
+        try:
+            board_by_id[int(key)] = item or {}
+        except (TypeError, ValueError):
+            continue
+    trackers: dict[int, dict[str, Any]] = {}
+    for number in known_issue_numbers:
+        issue = issues_by_number.get(number) or {}
+        board_item = board_by_id.get(number)
+        title = (board_item or {}).get("title") or issue.get("title") or ""
+        named = extract_tracking_issue(title, "")
+        if board_item is None and not (
+            "kind/tracker" in (issue.get("labels") or [])
+            or named == number
+            or (named is None and _UNNUMBERED_VEP_TITLE.match(title))
+        ):
+            continue
+        trackers[number] = {
+            "title": title,
+            "body": (board_item or {}).get("body") or issue.get("body") or "",
+            "parent": issue.get("parent"),
+        }
+
+    proposals = [pr for pr in enhancements_prs if isinstance(pr, dict) and pr.get("number")]
+    ownership = resolve_proposal_pr_ownership(
+        {number: tracker["body"] for number, tracker in trackers.items()
+         if ((board_by_id.get(number) or {}).get("fields") or {}).get("Status")
+         not in ("Removed from Milestone", "Complete")},
+        {pr["number"]: pr.get("vep_issue_number") for pr in proposals},
+        known_issues=known_issue_numbers,
+        pr_candidates={pr["number"]: pr["vep_issue_candidates"]
+                       for pr in proposals if pr.get("vep_issue_candidates")},
+    )
+    owners = {pr_num: owner for pr_num, (owner, _conflict) in ownership.items() if owner is not None}
+    relations = build_relations(trackers, proposals, owners)
+
+    discovered_by_id = {vep.tracking_issue_id: vep for vep in discovered_veps}
+    for vep in discovered_veps:
+        related = []
+        for other_id, evidence in sorted(relations.get(vep.tracking_issue_id, {}).items()):
+            other = discovered_by_id.get(other_id)
+            board_item = board_by_id.get(other_id)
+            state = (issues_by_number.get(other_id) or {}).get("state") or (board_item or {}).get("state")
+            related.append(RelatedVEP(
+                tracking_issue_id=other_id,
+                title=trackers[other_id]["title"],
+                evidence=evidence,
+                on_board=board_item is not None,
+                tracker_state=(state or "open").lower(),
+                status=((board_item.get("fields") or {}).get("Status") or "unset")
+                if board_item is not None else None,
+                scope=other.scope if other else None,
+                target_stage=other.resolved_target_stage if other else None,
+            ))
+        vep.related_veps = related
 
 
 def _carry_previous_attention(existing_veps: list, discovered_veps: list) -> None:
@@ -1317,6 +1410,16 @@ def fetch_veps_node(state: VEPState) -> Any:
                 f"unanswered for {vep_info.pending_ping.days_unanswered} day(s)",
                 node="fetch_veps")
     log(f"Tracker scope: {scope_counts}", node="fetch_veps")
+
+    # ---- Cross-VEP relations (first pass: links plus fact snapshots) ----
+    # The analysis adds each related VEP's computed level in a second pass,
+    # once every VEP's level exists. The tracker set is the issue index plus
+    # the board, same inputs the ownership assembly resolves against.
+    _attach_related_veps(discovered_veps, board_veps, issues_by_number,
+                         enhancements_prs,
+                         known_tracker_numbers(board_veps, issues_by_number))
+    related_count = sum(1 for vep in discovered_veps if vep.related_veps)
+    log(f"Cross-VEP relations: {related_count} VEP(s) linked to another VEP", node="fetch_veps")
 
     # ---- Debug subset filter (--veps) ----
     # Applied after reconciliation so the filtered VEPs still get fully

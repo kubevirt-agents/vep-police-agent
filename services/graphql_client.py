@@ -294,7 +294,8 @@ query($owner: String!, $repo: String!, $number: Int!) {
 # GraphQL query to list all issues in a repository with the fields the VEP
 # index needs. The MCP server's issue search is REST-search rate limited and
 # historically truncated, while this connection pages through every issue
-# and reports the repository's own totalCount.
+# and reports the repository's own totalCount. The sub-issue parent links
+# umbrella VEPs to their children at no extra query cost.
 _ISSUES_LISTING_QUERY = """
 query($owner: String!, $repo: String!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
@@ -311,6 +312,7 @@ query($owner: String!, $repo: String!, $cursor: String) {
         author { login }
         assignees(first: 5) { nodes { login } }
         labels(first: 20) { nodes { name } }
+        parent { number repository { nameWithOwner } }
       }
       pageInfo { hasNextPage endCursor }
     }

@@ -20,6 +20,7 @@ from services.attribution import (
     resolve_index_ownership,
 )
 from services.graphql_client import (
+    ENHANCEMENTS_REPO,
     fetch_merge_base_commit,
     fetch_pr_conversation,
     fetch_repository_issues,
@@ -1392,6 +1393,10 @@ def _issue_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
     ]
     assignees = (node.get("assignees") or {}).get("nodes") or []
     body = node.get("body") or ""
+    # A sub-issue may sit under an issue of another repository, whose number
+    # means nothing here.
+    parent = node.get("parent") or {}
+    same_repo_parent = (parent.get("repository") or {}).get("nameWithOwner") == ENHANCEMENTS_REPO
     return {
         "number": node.get("number"),
         "title": node.get("title"),
@@ -1405,6 +1410,7 @@ def _issue_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
         "body_preview": body[:500] if body else "",
         "assignee": assignees[0].get("login") if assignees and isinstance(assignees[0], dict) else None,
         "author": (node.get("author") or {}).get("login"),
+        "parent": parent.get("number") if same_repo_parent else None,
     }
 
 

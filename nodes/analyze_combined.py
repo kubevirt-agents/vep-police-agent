@@ -33,7 +33,7 @@ from services.urgency import (
     days_to_next_freeze,
 )
 from services.utils import log
-from state import PRInfo, VEPState
+from state import PRInfo, RelatedVEP, VEPState
 
 _GOVERNANCE_MODEL_CACHE: str | None = None
 
@@ -320,7 +320,33 @@ def _apply_all_merged_shortcut(vep, release_phase: str, boundary: ReleaseBoundar
     return True
 
 
-def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None) -> dict[str, Any]:
+def _computed_state(vep) -> tuple[str | None, str | None]:
+    """A VEP's computed level and the first fact behind it."""
+    attention = (vep.analysis or {}).get("attention") or {}
+    reasons = attention.get("attention_reasons") or []
+    return attention.get("computed_level"), (reasons[0].get("text") if reasons else None)
+
+
+def _related_line(related: RelatedVEP, computed: tuple[str | None, str | None] | None) -> str:
+    """One line per related VEP: how the two are linked, then the related
+    VEP's own code-computed state this cycle."""
+    facts = [f"on this board, Status {related.status}" if related.on_board
+             else "not on this release's board"]
+    if related.scope:
+        facts.append(f"scope {related.scope}")
+    if related.target_stage and related.target_stage != "unknown":
+        facts.append(f"target {related.target_stage}")
+    facts.append(f"tracker {related.tracker_state}")
+    state = ", ".join(facts)
+    level, reason = computed or (None, None)
+    if level:
+        state += f"; computed level {level}" + (f": {reason}" if reason else "")
+    links = "; ".join(related.evidence[:3])
+    return f'VEP {related.tracking_issue_id} "{related.title[:80]}" ({links}): {state}'
+
+
+def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None,
+                     computed_states: dict[int, tuple[str | None, str | None]] | None = None) -> dict[str, Any]:
     """One VEP's analysis input: the model dump plus derived facts, minus
     data the LLM must not see.
 
@@ -334,9 +360,17 @@ def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None) 
     previous urgency) is stripped as well: previous levels are change-
     detection state for the code, never prompt context - feeding them
     back invites the model to defend its own past verdicts.
+
+    Related VEPs become one line each; `computed_states` (tracking id ->
+    computed level and its first fact, this cycle) adds the level of every
+    related VEP analyzed this run.
     """
     d = vep.model_dump(mode='json')
     d.pop("analysis", None)
+    d["related_veps"] = [
+        _related_line(related, (computed_states or {}).get(related.tracking_issue_id))
+        for related in vep.related_veps
+    ]
     d["previous_release_work"] = _previous_release_work(vep, boundary)
     if release_phase == "design":
         d.pop("implementation_prs", None)
@@ -475,6 +509,11 @@ def analyze_combined_node(state: VEPState) -> Any:
         computed["computed_level"] = computed["attention_level"]
         _set_vep_attention(vep, computed)
 
+    # Second pass of the cross-VEP context: with every computed level in
+    # place, each related VEP's state line can carry it. Captured before the
+    # batches, which replace the attention with the LLM's.
+    computed_states = {vep.tracking_issue_id: _computed_state(vep) for vep in veps}
+
     # Extract phase_risks from VEPs for focused analysis
     phase_risks = []
     for vep in veps:
@@ -594,6 +633,13 @@ INPUT: Each VEP has raw context data from fetch nodes:
     churn that re-adds lgtm is routine). "merge_blocked_impl_prs" lists open impl PRs
     without a label route - during the freeze they can merge only via a granted exception
     (check context.exceptions) or by waiting for the thaw.
+- Each VEP carries "related_veps": one line per other VEP the index links to this one, computed
+  in code - first how they are linked (a GitHub sub-issue link, a tracker or proposal naming
+  the other VEP or linking its proposal, a proposal editing the other VEP's design directory,
+  with the quoted text where there is one), then that VEP's own state this cycle (board
+  Status, scope, target stage, tracker state, and its computed level with the fact behind it).
+  A related VEP's state can matter here: a child cannot land before a stalled parent design.
+  Only the listed links exist - never infer a relation from similar titles.
 
 YOUR ANALYSIS TASKS:
 
@@ -659,7 +705,9 @@ YOUR ANALYSIS TASKS:
    c) health_summary: ONE sentence, human-readable, suitable for a project-board comment.
       Never include a person's name or @handle in it - refer to roles (owner, reviewer,
       release team), like in suggested_action. The owner_statements quotes carry logins,
-      but the board comment must not repeat them.
+      but the board comment must not repeat them. When a related VEP's state affects this
+      VEP (e.g. its parent's design is stalled or contested, or a dependency is out of
+      scope), say so and name it as "VEP <number>".
    d) compliance_flags: list of strings for obvious policy violations (may be empty - a
       later workstream fills this in more thoroughly).
    e) suggested_action: the ONE most important next step as "<role> to <action>", where <role>
@@ -735,7 +783,7 @@ and issue category - consolidate related issues into a single alert."""
 
         release_schedule = state.get("release_schedule")
         veps_data = [
-            _vep_llm_payload(vep, release_phase, boundary) for vep in batch_veps
+            _vep_llm_payload(vep, release_phase, boundary, computed_states) for vep in batch_veps
         ]
 
         batch_context = {
@@ -765,7 +813,8 @@ For EVERY VEP:
 2. Decide attention_level (needs_attention/watch/ok): keep computed_attention.level, or
    move it exactly one level with a level_move_reason (see task 5 in the system prompt).
 3. List concrete attention_reasons (PR numbers, day counts, unaddressed change requests).
-4. Write a one-sentence health_summary suitable for a board comment.
+4. Write a one-sentence health_summary suitable for a board comment, naming a related VEP as
+   "VEP <number>" when its state (related_veps) affects this one.
 5. Note any obvious compliance_flags (policy checklist violations).
 6. Give one suggested_action as "<role> to <action>" (role: author, reviewer, approver,
    owner, release team), or null when nobody needs to act.

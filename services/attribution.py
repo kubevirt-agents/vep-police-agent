@@ -456,6 +456,24 @@ def resolve_proposal_pr_ownership(
 _OUT_OF_SCOPE_STATUSES = ("Removed from Milestone", "Complete")
 
 
+def known_tracker_numbers(
+    board_veps: dict[int | str, dict[str, Any]],
+    issues_by_number: dict[int, dict[str, Any]],
+) -> set[int]:
+    """The tracker numbers that exist: issue index numbers plus board keys.
+
+    Board keys may be int (in memory) or str (after a JSON cache
+    round-trip), so keys that are not numeric are skipped.
+    """
+    numbers = set(issues_by_number)
+    for key in board_veps:
+        try:
+            numbers.add(int(key))
+        except (TypeError, ValueError):
+            continue
+    return numbers
+
+
 def resolve_index_ownership(
     board_veps: dict[int | str, dict[str, Any]],
     issues_index: list[dict[str, Any]],
@@ -498,12 +516,7 @@ def resolve_index_ownership(
             or (issue or {}).get("body_preview")
             or ""
         )
-    known_issue_numbers = set(issues_by_number)
-    for key in board_veps:
-        try:
-            known_issue_numbers.add(int(key))
-        except (TypeError, ValueError):
-            continue
+    known_issue_numbers = known_tracker_numbers(board_veps, issues_by_number)
 
     def _refs_and_candidates(prs: list[dict[str, Any]]) -> tuple[dict[int, int | None], dict[int, list[int]]]:
         by_number: dict[int, dict[str, Any]] = {}
