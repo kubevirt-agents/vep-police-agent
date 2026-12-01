@@ -79,7 +79,6 @@ def _fetch(monkeypatch, board_veps, issues=(), prs=(), enhancements_prs=()):
         "vep_files_index": [],
         "enhancements_prs": list(enhancements_prs),
         "prs_index": list(prs),
-        "vep_to_pr_mappings": {},
     }
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
                         lambda cache_max_age_minutes=60: context)

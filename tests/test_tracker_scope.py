@@ -363,7 +363,6 @@ def _fetch(monkeypatch, board_veps, issues=(), prs=(), enhancements_prs=()):
         "vep_files_index": [],
         "enhancements_prs": list(enhancements_prs),
         "prs_index": list(prs),
-        "vep_to_pr_mappings": {},
         "release_deadlines": dict(V1_11_DEADLINES),
     }
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",

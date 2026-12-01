@@ -271,9 +271,8 @@ def _check_development_phase_risks(
 
     log(f"CF deadline (with extension): {cf_with_extension.date()}, days remaining: {days_to_cf}", node="check_phase_risks")
 
-    # Get kubevirt PRs and VEP-to-PR mappings
+    # Get kubevirt PRs
     prs_index = indexed_context.get("prs_index", [])
-    vep_to_pr_mappings = indexed_context.get("vep_to_pr_mappings", {})
     enhancements_prs = indexed_context.get("enhancements_prs", [])
     phase_fraction = _compute_phase_fraction(release_deadlines)
 
@@ -306,22 +305,8 @@ def _check_development_phase_risks(
                 impl_pr_numbers.add(pr_num)
                 impl_prs.append(pr)
 
-        # Source 2: VEP-to-PR mappings (PRs with "vep-N" in title/body)
-        vep_num_str = str(vep_issue_num)
-        for pr in vep_to_pr_mappings.get(vep_num_str, []):
-            pr_num = pr.get("number")
-            base_ref = pr.get("base_ref")
-            if not base_ref and pr_num:
-                idx = prs_by_number.get(pr_num)
-                if idx:
-                    base_ref = idx.get("base_ref")
-            if base_ref and base_ref not in ("main", "master"):
-                continue
-            if pr_num and pr_num not in impl_pr_numbers:
-                impl_pr_numbers.add(pr_num)
-                impl_prs.append(pr)
-
-        # Source 3: prs_index by vep_issue_number (PRs referencing tracking issue)
+        # Self-declared PRs: prs_index by vep_issue_number (PRs referencing
+        # the tracking issue)
         for pr in prs_index:
             if isinstance(pr, dict) and pr.get("vep_issue_number") == vep_issue_num:
                 pr_num = pr.get("number")

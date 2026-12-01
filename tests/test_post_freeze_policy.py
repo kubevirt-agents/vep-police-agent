@@ -322,7 +322,6 @@ def test_fetch_veps_computes_post_freeze_end_to_end(monkeypatch):
         "vep_files_index": [],
         "enhancements_prs": [],
         "prs_index": [_kv_pr(17135, 227, LABELS_17135_INCIDENT)],
-        "vep_to_pr_mappings": {},
         "release_deadlines": dict(V1_10_DEADLINES),
     }
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",

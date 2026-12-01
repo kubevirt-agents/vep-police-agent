@@ -81,7 +81,6 @@ def _indexed_context():
         "vep_files_index": [],
         "enhancements_prs": [],
         "prs_index": [_pr(18750, vep_issue_number=25)],
-        "vep_to_pr_mappings": {},
     }
 
 
@@ -127,7 +126,6 @@ def test_reconciliation_tracker_body_comes_from_the_board_query(monkeypatch, boa
             "vep_files_index": [],
             "enhancements_prs": [],
             "prs_index": [_pr(18750, vep_issue_number=None)],
-            "vep_to_pr_mappings": {},
         }
 
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
@@ -143,7 +141,7 @@ def test_reconciliation_tracker_body_comes_from_the_board_query(monkeypatch, boa
     assert {pr.number for pr in vep_416.implementation_prs} == set()
 
 
-def _single_tracker_context(board_key, pr, mappings=None):
+def _single_tracker_context(board_key, pr):
     return {
         "current_release": "v1.11",
         "board_veps": {board_key(4242): _board_item("VEP 4242: Foo", [])},
@@ -151,18 +149,16 @@ def _single_tracker_context(board_key, pr, mappings=None):
         "vep_files_index": [],
         "enhancements_prs": [],
         "prs_index": [pr],
-        "vep_to_pr_mappings": mappings or {},
     }
 
 
 def test_vep_mention_alone_does_not_attribute_an_impl_pr(monkeypatch):
     """A kubevirt PR that only mentions the VEP in its title (no tracker
     declaration, not listed by the tracker) is not the VEP's implementation:
-    the attribution layer's PR sets are the only PR facts. The title/body
-    vep_to_pr_mappings used to attach such PRs to the analysis input."""
+    the attribution layer's PR sets are the only PR facts."""
     mention = _pr(424500, vep_issue_number=None)
     mention["title"] = "vep-4242: unrelated cleanup"
-    context = _single_tracker_context(int, mention, mappings={"4242": [mention]})
+    context = _single_tracker_context(int, mention)
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
                         lambda cache_max_age_minutes=60: context)
 
@@ -228,7 +224,6 @@ def test_post_ga_cleanup_pr_not_added_to_state(monkeypatch):
             "vep_files_index": [],
             "enhancements_prs": [],
             "prs_index": [_pr(18715, vep_issue_number=None)],
-            "vep_to_pr_mappings": {},
         }
 
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
@@ -259,7 +254,6 @@ def test_off_board_declaring_pr_dropped_from_state(monkeypatch):
             "vep_files_index": [],
             "enhancements_prs": [],
             "prs_index": [_pr_with_candidates(18727, 349, [349])],
-            "vep_to_pr_mappings": {},
         }
 
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
@@ -306,7 +300,6 @@ def test_tracker_listed_proposal_pr_added_to_state(monkeypatch):
                  "title": "Auto provision backup PVCs"},
             ],
             "prs_index": [],
-            "vep_to_pr_mappings": {},
         }
 
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",

@@ -79,7 +79,6 @@ def _fetch(monkeypatch, items, enhancements_prs=(), completeness=()):
         "vep_files_index": [],
         "enhancements_prs": list(enhancements_prs),
         "prs_index": [],
-        "vep_to_pr_mappings": {},
         "release_deadlines": {},
         "cycle_start_date": "2026-10-21",
         "index_completeness": list(completeness),

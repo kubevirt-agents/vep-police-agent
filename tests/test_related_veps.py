@@ -118,7 +118,6 @@ def _context(board, issues=(), proposals=()):
         "vep_files_index": [],
         "enhancements_prs": list(proposals),
         "prs_index": [],
-        "vep_to_pr_mappings": {},
     }
 
 

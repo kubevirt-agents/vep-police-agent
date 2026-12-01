@@ -3045,150 +3045,6 @@ def index_project_board_items(version: str | None = None) -> dict[int, dict[str,
         return {}
 
 
-def index_vep_pr_mappings(prs_index: list[dict[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
-    """Pre-compute VEP number to PR mappings from kubevirt/kubevirt PRs.
-
-    When the PR title names specific VEPs, maps only to those (title is
-    authoritative). Falls back to body matches when the title has no VEP ref.
-
-    Args:
-        prs_index: Optional pre-fetched PRs list. If None, will be fetched.
-
-    Returns:
-        Dict mapping vep_number (e.g., "176") -> [list of matching PRs]
-    """
-    log("Computing VEP-to-PR mappings from kubevirt/kubevirt", node="indexer")
-
-    if prs_index is None:
-        prs_index = index_kubevirt_prs()
-
-    vep_pattern = re.compile(r'vep[-\s#]?(\d+)', re.IGNORECASE)
-    mappings: dict[str, list[dict[str, Any]]] = {}
-
-    for pr in prs_index:
-        if not isinstance(pr, dict):
-            continue
-        # Skip raw_data entries
-        if "raw_data" in pr:
-            continue
-
-        title = pr.get("title", "") or ""
-        body = pr.get("body_preview", "") or pr.get("body", "") or ""
-
-        title_matches = set(vep_pattern.findall(title))
-        body_matches = set(vep_pattern.findall(body))
-
-        # Title is authoritative: if it names VEPs, ignore body-only mentions
-        matches = title_matches if title_matches else body_matches
-
-        pr_data = {
-            "number": pr.get("number"),
-            "title": pr.get("title"),
-            "state": pr.get("state"),
-            "merged": pr.get("merged", False),
-            "merged_at": pr.get("merged_at"),
-            "url": pr.get("html_url") or pr.get("url"),
-            "labels": pr.get("labels", []),
-            "created_at": pr.get("created_at"),
-            "updated_at": pr.get("updated_at"),
-            "base_ref": pr.get("base_ref"),
-        }
-
-        for vep_num in matches:
-            if vep_num not in mappings:
-                mappings[vep_num] = []
-            mappings[vep_num].append(pr_data)
-
-    total_prs = sum(len(prs) for prs in mappings.values())
-    log(f"Mapped {total_prs} PRs to {len(mappings)} VEPs", node="indexer")
-    return mappings
-
-
-def index_approved_vep_prs(prs_index: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Index PRs with 'approved-vep' label from kubevirt/kubevirt.
-
-    These are PRs that implement approved VEPs. Per vladikr's approach,
-    monitoring these helps identify lingering implementation PRs.
-
-    Also detects mismatched PRs: those with 'approved-vep' label but no
-    VEP reference in title/body (indicates labeling error).
-
-    Args:
-        prs_index: Optional pre-fetched PRs list. If None, will be fetched.
-
-    Returns:
-        List of PRs with approved-vep label, enriched with staleness and mismatch info.
-    """
-    log("Indexing 'approved-vep' labeled PRs", node="indexer")
-
-    if prs_index is None:
-        prs_index = index_kubevirt_prs()
-
-    approved_vep_prs = []
-    now = datetime.now(UTC)
-
-    # Pattern to detect VEP references (e.g., "VEP-123", "vep 123", "VEP#123")
-    vep_pattern = re.compile(r'vep[-\s#]?(\d+)', re.IGNORECASE)
-
-    for pr in prs_index:
-        if not isinstance(pr, dict):
-            continue
-        # Skip raw_data entries
-        if "raw_data" in pr:
-            continue
-
-        labels = pr.get("labels", [])
-        # Handle both string labels and dict labels
-        label_names = []
-        for label in labels:
-            if isinstance(label, str):
-                label_names.append(label.lower())
-            elif isinstance(label, dict):
-                label_names.append(label.get("name", "").lower())
-
-        if "approved-vep" in label_names:
-            # Calculate staleness
-            updated_at = pr.get("updated_at")
-            days_since_update = None
-            if updated_at:
-                try:
-                    if isinstance(updated_at, str):
-                        updated_dt = datetime.fromisoformat(updated_at)
-                        # Make naive for comparison
-                        updated_dt = updated_dt.replace(tzinfo=None)
-                    else:
-                        updated_dt = updated_at
-                    days_since_update = (now - updated_dt).days
-                except (ValueError, TypeError):
-                    pass
-
-            # Check for VEP reference in title and body
-            title = pr.get("title", "")
-            body = pr.get("body", "")
-            text_to_search = f"{title} {body}"
-            vep_matches = vep_pattern.findall(text_to_search)
-            has_vep_reference = len(vep_matches) > 0
-
-            approved_vep_prs.append({
-                "number": pr.get("number"),
-                "title": pr.get("title"),
-                "state": pr.get("state"),
-                "url": pr.get("html_url") or pr.get("url"),
-                "labels": labels,
-                "updated_at": updated_at,
-                "days_since_update": days_since_update,
-                "is_open": pr.get("state") == "open",
-                "has_vep_reference": has_vep_reference,
-                "is_mismatched": not has_vep_reference,  # Label exists but no VEP ref
-                "matched_vep_numbers": vep_matches if has_vep_reference else [],
-            })
-
-    # Count mismatched for logging
-    mismatched_count = sum(1 for pr in approved_vep_prs if pr.get("is_mismatched"))
-    log(f"Found {len(approved_vep_prs)} PRs with 'approved-vep' label ({mismatched_count} mismatched)", node="indexer")
-    return approved_vep_prs
-
-
 def _load_cached_index(cache_file: Path, max_age_minutes: int = 60) -> dict[str, Any] | None:
     """Load cached indexed context if it exists and is fresh.
     
@@ -3486,61 +3342,6 @@ def compute_phase_detail(
     log(f"Phase detail computed: {detail}", node="indexer")
     return detail
 
-def compute_veps_missing_prs(
-    project_board_items: dict[int, dict[str, Any]],
-    vep_to_pr_mappings: dict[str, list[dict[str, Any]]]
-) -> list[dict[str, Any]]:
-    """Find tracked VEPs that have no implementation PRs.
-
-    VEPs with status "Tracked" or "At risk" should have implementation PRs.
-    This function identifies VEPs on the project board that are missing PRs.
-
-    Prioritizes board data (impl_prs from issue body/fields) over label-based
-    VEP-to-PR mappings for more accurate tracking.
-
-    Args:
-        project_board_items: Dict mapping issue number to board item data
-            (includes impl_prs field if parsed from board)
-        vep_to_pr_mappings: Dict mapping VEP number (string) to list of PRs
-            (from label-based matching as fallback)
-
-    Returns:
-        List of VEPs that are tracked but have no implementation PRs
-    """
-    missing = []
-    for issue_num, item in project_board_items.items():
-        if not isinstance(item, dict):
-            continue
-
-        fields = item.get("fields", {})
-        status = fields.get("Status", "")
-
-        # Only check VEPs that are actively tracked
-        if status in ["Tracked", "At risk"]:
-            # Check board data first (impl_prs from issue body/fields)
-            board_impl_prs = item.get("impl_prs", [])
-            has_impl_prs = len(board_impl_prs) > 0
-
-            # Fallback to label-based mappings if no board data
-            if not has_impl_prs:
-                vep_num = str(issue_num)
-                label_prs = vep_to_pr_mappings.get(vep_num, [])
-                has_impl_prs = len(label_prs) > 0
-
-            # VEP is missing PRs if neither source has any
-            if not has_impl_prs:
-                missing.append({
-                    "issue_number": issue_num,
-                    "title": item.get("title"),
-                    "status": status,
-                    "url": item.get("url"),
-                    "priority": fields.get("Priority"),
-                })
-
-    log(f"Found {len(missing)} tracked VEPs without implementation PRs", node="indexer")
-    return missing
-
-
 def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: int = 60) -> dict[str, Any]:
     """Create a comprehensive indexed context for VEP discovery.
     
@@ -3561,8 +3362,6 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
         - prs_index: List of PRs in kubevirt repo
         - vep_files_index: List of VEP files in veps/ directory
         - board_veps: VEPs from GitHub Project V2 board with all fields
-        - vep_to_pr_mappings: Pre-computed VEP number to implementation PR mappings
-        - approved_vep_prs: PRs with 'approved-vep' label
         - index_completeness: INDEX_INCOMPLETE signals, empty when every listing is complete
     """
     # Try to load from cache first
@@ -3625,9 +3424,8 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     # Don't filter by date for proposal PRs
     enhancements_prs = index_enhancements_prs(completeness=index_completeness)
 
-    # Fetch project board items and VEP-to-PR mappings (needed for compute_veps_missing_prs)
+    # Fetch project board items
     project_board_items = index_project_board_items(version=release_version)
-    vep_to_pr_mappings = index_vep_pr_mappings(prs_index=prs_index)
     issues_index = index_enhancements_issues(days_back=days_back, completeness=index_completeness)
 
     # Enrichment must cover every open PR the finished index attributes: the
@@ -3646,12 +3444,6 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
         "vep_files_index": index_vep_files(),
         # Board data with impl_prs (source-of-truth for targeted VEPs)
         "board_veps": project_board_items,
-        # Pre-computed VEP-to-PR mappings
-        "vep_to_pr_mappings": vep_to_pr_mappings,
-        # PRs with approved-vep label
-        "approved_vep_prs": index_approved_vep_prs(prs_index=prs_index),
-        # VEPs that are tracked but have no implementation PRs
-        "veps_missing_prs": compute_veps_missing_prs(project_board_items, vep_to_pr_mappings),
         # INDEX_INCOMPLETE signals from the fetchers (empty when complete)
         "index_completeness": index_completeness,
         "indexed_at": datetime.now(UTC).isoformat(),
@@ -3699,14 +3491,11 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     enhancements_prs_count = len(indexed_context["enhancements_prs"])
     vep_files_count = len(indexed_context["vep_files_index"])
     board_items_count = len(indexed_context["board_veps"])
-    vep_pr_mappings_count = len(indexed_context["vep_to_pr_mappings"])
-    approved_vep_prs_count = len(indexed_context["approved_vep_prs"])
-    veps_missing_prs_count = len(indexed_context["veps_missing_prs"])
     phase = indexed_context["release_phase"]
     deadlines = indexed_context["release_deadlines"]
 
     log(f"Indexed context created: release={release}, readme={readme_available}, issues={issues_count}, prs={prs_count}, enhancements_prs={enhancements_prs_count}, vep_files={vep_files_count}, phase={phase}, deadlines={deadlines}", node="indexer")
-    log(f"  - Project board items: {board_items_count}, VEP-to-PR mappings: {vep_pr_mappings_count}, approved-vep PRs: {approved_vep_prs_count}, VEPs missing PRs: {veps_missing_prs_count}", node="indexer")
+    log(f"  - Project board items: {board_items_count}", node="indexer")
 
     # Diagnostic: log issues excluded as non-VEP related
     all_issues = indexed_context["issues_index"]

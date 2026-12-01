@@ -293,7 +293,6 @@ class TestIndexIncompleteAlert:
                 "vep_files_index": [],
                 "enhancements_prs": [],
                 "prs_index": [],
-                "vep_to_pr_mappings": {},
                 "index_completeness": ["kubevirt/enhancements issues: indexed 1 of 200"],
             }
 
@@ -317,7 +316,6 @@ class TestIndexIncompleteAlert:
                 "vep_files_index": [],
                 "enhancements_prs": [],
                 "prs_index": [],
-                "vep_to_pr_mappings": {},
                 "index_completeness": [],
             }
 

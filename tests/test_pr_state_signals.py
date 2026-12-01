@@ -1116,7 +1116,6 @@ class TestProposalPrStateOnVepInfo:
                 "conversation": conversation,
             }],
             "prs_index": [],
-            "vep_to_pr_mappings": {},
         }
         monkeypatch.setattr(
             fetch_veps_module, "create_indexed_context",
@@ -1158,7 +1157,6 @@ class TestProposalPrStateOnVepInfo:
                 "author": "someone", "labels": [], "is_draft": True,
                 "conversation": {},
             }],
-            "vep_to_pr_mappings": {},
         }
         monkeypatch.setattr(
             fetch_veps_module, "create_indexed_context",
@@ -1211,7 +1209,6 @@ class TestOwnerSilentFromStandingChangeRequest:
                     "conversation": conversation,
                 }],
                 "prs_index": [],
-                "vep_to_pr_mappings": {},
                 # Enhancement freeze 36 days out, so the 14-day threshold applies.
                 "release_deadlines": {"enhancement_freeze": "2027-01-06",
                                       "code_freeze": "2027-02-24"},
@@ -1279,7 +1276,6 @@ class TestOwnerSilentFromStandingChangeRequest:
                     "conversation": conversation,
                 }],
                 "prs_index": [],
-                "vep_to_pr_mappings": {},
                 "release_deadlines": release_deadlines,
             }
             monkeypatch.setattr(
