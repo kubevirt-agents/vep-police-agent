@@ -38,7 +38,6 @@ KNOWN_MASTER_LEAKS = Counter({
     ("nodes/fetch_veps.py", "VEP 491"): 1,
     ("nodes/update_sheets.py", "#456"): 1,
     ("services/attribution.py", "VEP 25"): 1,
-    ("services/attribution.py", "#399"): 2,
     ("services/mcp_factory.py", "VEP 160"): 3,
     ("main.py", "vep-0465"): 1,
 })

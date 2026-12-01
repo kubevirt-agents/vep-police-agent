@@ -13,7 +13,11 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from services.attribution import extract_tracking_issue
+from services.attribution import (
+    extract_tracking_candidates,
+    extract_tracking_issue,
+    parse_enumerated_impl_prs,
+)
 from services.graphql_client import (
     fetch_merge_base_commit,
     fetch_pr_conversation,
@@ -1385,13 +1389,24 @@ def index_enhancements_issues(days_back: int | None = 365, completeness: list[st
     return []
 
 
-def _extract_vep_issue_number(title: str, body: str) -> int | None:
-    """Extract the VEP tracking issue number a PR references.
+def _extract_vep_issue_candidates(title: str, body: str, pr_number: Any = None) -> list[int]:
+    """Collect every tracker-issue number a PR references, priority-ordered.
 
-    Thin wrapper over services.attribution.extract_tracking_issue, the single
-    unit-tested implementation of PR -> tracking-issue reference extraction.
+    Thin wrapper over services.attribution.extract_tracking_candidates, the
+    single unit-tested implementation of PR -> tracking-issue reference
+    extraction. Also surfaces a title/body disagreement as a hygiene warning:
+    a declaration that conflicts with the title (e.g. a typo'd VEP number in
+    the title, or a "VEP tracking issue" line pointing at a kubevirt PR
+    number) is worth the release team's attention even when the resolution
+    picks the right tracker.
     """
-    return extract_tracking_issue(title, body)
+    candidates = extract_tracking_candidates(title, body)
+    title_ref = extract_tracking_issue(title, "")
+    if title_ref is not None and candidates and title_ref != candidates[0]:
+        who = f"PR #{pr_number}: " if pr_number is not None else ""
+        log(f"{who}title references tracker #{title_ref} but the body declares "
+            f"#{candidates[0]} - hygiene flag", node="indexer", level="WARNING")
+    return candidates
 
 
 def _enh_pr_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
@@ -1414,6 +1429,7 @@ def _enh_pr_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
         f.get("path") for f in (node.get("files") or {}).get("nodes") or []
         if isinstance(f, dict) and f.get("path")
     ]
+    candidates = _extract_vep_issue_candidates(title, body, node.get("number"))
     return {
         "number": node.get("number"),
         "title": title,
@@ -1425,7 +1441,8 @@ def _enh_pr_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
         "html_url": node.get("url"),
         "created_at": node.get("createdAt"),
         "updated_at": node.get("updatedAt"),
-        "vep_issue_number": _extract_vep_issue_number(title, body),
+        "vep_issue_number": candidates[0] if candidates else None,
+        "vep_issue_candidates": candidates,
         "review_count": None,  # Populated by conversation enrichment for candidates
         "labels": labels,
         "is_draft": bool(node.get("isDraft")),
@@ -1592,8 +1609,9 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                     created_at = pr.get("created_at")
                     updated_at = pr.get("updated_at")
 
-                    # Extract VEP issue number from body and title
-                    vep_issue_num = _extract_vep_issue_number(title, body)
+                    # Extract VEP issue candidates from body and title
+                    candidates = _extract_vep_issue_candidates(title, body, pr_number)
+                    vep_issue_num = candidates[0] if candidates else None
                     log(f"  Enhancements PR #{pr_number}: title='{title[:60]}', body_len={len(body)}, vep_issue={vep_issue_num}", node="indexer", level="DEBUG")
 
                     # Get review count (approximation from review_comments count)
@@ -1614,6 +1632,7 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                         "created_at": created_at,
                         "updated_at": updated_at,
                         "vep_issue_number": vep_issue_num,
+                        "vep_issue_candidates": candidates,
                         "review_count": review_count,
                         # The REST listing carries labels and draft state too
                         "labels": [l.get("name") if isinstance(l, dict) else l for l in pr.get("labels", [])],
@@ -1691,9 +1710,10 @@ def _search_kubevirt_prs_referencing_veps(completeness: list[str] | None = None)
 
             body = item.get("body") or ""
             title = item.get("title") or ""
-            vep_issue_num = _extract_vep_issue_number(title, body)
+            candidates = _extract_vep_issue_candidates(title, body, pr_num)
+            vep_issue_num = candidates[0] if candidates else None
 
-            if vep_issue_num:
+            if candidates:
                 seen_numbers.add(pr_num)
                 merged = bool(item.get("merged")) or item.get("mergedAt") is not None
                 all_prs.append({
@@ -1708,6 +1728,7 @@ def _search_kubevirt_prs_referencing_veps(completeness: list[str] | None = None)
                     "updated_at": item.get("updatedAt"),
                     "body_preview": body[:500] if body else "",
                     "vep_issue_number": vep_issue_num,
+                    "vep_issue_candidates": candidates,
                     "labels": [
                         l.get("name") for l in (item.get("labels") or {}).get("nodes") or []
                         if isinstance(l, dict) and l.get("name")
@@ -1853,8 +1874,9 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
                         body = pr.get("body") or ""
                         title = pr.get("title") or ""
 
-                        # Extract VEP issue number from PR body
-                        vep_issue_num = _extract_vep_issue_number(title, body)
+                        # Extract VEP issue candidates from PR body
+                        candidates = _extract_vep_issue_candidates(title, body, pr.get("number"))
+                        vep_issue_num = candidates[0] if candidates else None
 
                         # Detect merged status: check both "merged" boolean and "merged_at" datetime
                         # GitHub list PRs endpoint returns merged_at but not merged boolean
@@ -1876,6 +1898,7 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
                             "updated_at": pr.get("updated_at"),
                             "body_preview": body[:500] if body else "",  # Truncated for VEP pattern matching
                             "vep_issue_number": vep_issue_num,  # Extracted VEP issue number
+                            "vep_issue_candidates": candidates,
                             "review_count": None,  # Will be populated below if fetch_reviews=True
                             "base_ref": base_ref,  # Target branch (e.g. "main", "release-1.8")
                             "is_draft": bool(pr.get("draft")),  # REST listing field
@@ -2634,10 +2657,16 @@ def index_project_board_items(version: str | None = None) -> dict[int, dict[str,
         for vep_data in veps.values():
             impl_prs = []
 
-            # Parse implementation PRs from issue body
+            # Parse implementation PRs from the tracker body. Section-aware:
+            # PRs listed under Post GA cleanup, related-work disclaimers or
+            # child-VEP lists are cross-references, not this tracker's work.
             body = vep_data.get("body", "")
             if body:
-                impl_prs.extend(_parse_impl_prs_from_text(body))
+                impl_prs.extend(
+                    {"number": pr_num,
+                     "url": f"https://github.com/kubevirt/kubevirt/pull/{pr_num}"}
+                    for pr_num in sorted(parse_enumerated_impl_prs(body))
+                )
 
             # Also check human-maintained text fields (Notes, etc.)
             fields = vep_data.get("fields", {})
@@ -3232,6 +3261,8 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
                         if not existing.get("vep_issue_number") and pr.get("vep_issue_number"):
                             existing["vep_issue_number"] = pr["vep_issue_number"]
                             updated_count += 1
+                        if not existing.get("vep_issue_candidates") and pr.get("vep_issue_candidates"):
+                            existing["vep_issue_candidates"] = pr["vep_issue_candidates"]
                         if not existing.get("merged") and pr.get("merged"):
                             existing["merged"] = pr["merged"]
                             existing["state"] = "merged"

@@ -126,9 +126,16 @@ exceptions). Flag violations as attention items:
 ## Attribution rules (context for reasoning)
 
 - VEP number == the GitHub **tracking issue** number (KEP model).
-- **One PR → at most one VEP**, via the PR's referenced tracking issue only.
-  No transitive "Depends on"; sub-VEP issue bodies listing a parent's design
-  PRs must not leak onto the sub-VEP.
+- **One PR → at most one VEP**, via the PR's referenced tracking issue: the
+  first reference that names a real tracker issue (a declaration pointing at
+  a PR number is not a reference). No transitive "Depends on"; sub-VEP issue
+  bodies listing a parent's design PRs must not leak onto the sub-VEP.
+- A PR that declares a real tracker which is not on this release's board is
+  **related** to whatever tracker lists it, never owned by it.
+- PRs a tracker lists under post-GA cleanup, in a list it disclaims as
+  tracking related work, or in a child-VEP list are **cross-references**, not
+  implementation. A proposal PR the tracker lists owns the PR only when
+  nothing competing declares it.
 - The **current-cycle project board is the cycle oracle**: a VEP is in-scope
   iff it is on the board with a live Status (not Removed / Complete) and is not
   next-cycle-only. Ignore next-cycle VEPs entirely.

@@ -11,7 +11,11 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import Any
 
-from services.attribution import resolve_impl_pr_ownership
+from services.attribution import (
+    resolve_impl_pr_ownership,
+    resolve_proposal_pr_ownership,
+    split_enumerated_impl_prs,
+)
 from services.indexer import create_indexed_context
 from services.release_membership import release_boundary
 from services.utils import log
@@ -102,6 +106,7 @@ def build_vep_summary_table(
     veps: list[Any],
     indexed_context: dict[str, Any] | None = None,
     pr_metadata_fetcher: Callable[[list[int]], dict[int, dict[str, Any]]] | None = None,
+    proposal_pr_metadata_fetcher: Callable[[list[int]], dict[int, dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build per-VEP summary table data.
 
@@ -112,6 +117,9 @@ def build_vep_summary_table(
             merged_at, base_ref) of impl PRs enumerated in a tracking issue but
             absent from prs_index ("widened" PRs). Defaults to
             services.indexer.fetch_pr_metadata_by_number. Injectable for tests.
+        proposal_pr_metadata_fetcher: Same for proposal PRs enumerated in a
+            tracking issue but absent from the enhancements index. Defaults to
+            fetch_pr_metadata_by_number against kubevirt/enhancements.
 
     Returns:
         List of dicts with table row data:
@@ -121,6 +129,9 @@ def build_vep_summary_table(
             "title": str,
             "proposal_prs": [{"number": int, "url": str}],
             "impl_prs": [{"number": int, "url": str}],
+            "related_impl_prs": [{"number": int, "url": str}] (kubevirt PRs the
+                tracker links but does not own: cross-referenced or owned by
+                another tracker),
             "urgency": str (RED/YELLOW/GREEN),
             "urgency_color": str,
             "status_comment": str (from the VEP's attention health_summary/reasons),
@@ -172,7 +183,19 @@ def build_vep_summary_table(
         issue_body = (issue.get("body") or issue.get("body_preview") or "") if issue else ""
         issue_bodies_by_id[vep.tracking_issue_id] = board_body or issue_body
 
+    # The tracker issues that exist, from the issue index plus the board: a
+    # reference naming one of these is a declaration, anything else (e.g. a
+    # kubevirt PR number) is not. Board keys may be int or str (cache
+    # round-trip).
+    known_issue_numbers: set[int] = set(issues_by_number.keys())
+    for key in board_veps:
+        try:
+            known_issue_numbers.add(int(key))
+        except (TypeError, ValueError):
+            continue
+
     pr_self_refs: dict[int, int | None] = {}
+    pr_candidates: dict[int, list[int]] = {}
     kubevirt_impl_prs_by_number: dict[int, dict[str, Any]] = {}
     for pr in kubevirt_prs:
         if not isinstance(pr, dict):
@@ -184,9 +207,29 @@ def build_vep_summary_table(
         if "enhancements" in pr_url:
             continue  # proposal PR, never an implementation PR
         pr_self_refs[pr_num] = pr.get("vep_issue_number")
+        if pr.get("vep_issue_candidates"):
+            pr_candidates[pr_num] = pr["vep_issue_candidates"]
         kubevirt_impl_prs_by_number[pr_num] = pr
 
-    ownership = resolve_impl_pr_ownership(issue_bodies_by_id, pr_self_refs)
+    ownership = resolve_impl_pr_ownership(
+        issue_bodies_by_id, pr_self_refs,
+        known_issues=known_issue_numbers, pr_candidates=pr_candidates,
+    )
+
+    # Cross-referenced impl PRs per tracker: PRs the tracker links that the
+    # ownership resolution does not place on it - listed under Post GA
+    # cleanup, disclaimed as related work, in child-VEP lists, or owned by a
+    # different tracker. The tracker's own previous-release PRs are NOT
+    # related (they are its work, just not this cycle's): ownership, not the
+    # cycle-filtered display list, decides.
+    related_impl_by_vep: dict[int, set[int]] = {}
+    for vep in veps:
+        listed, cross_referenced = split_enumerated_impl_prs(issue_bodies_by_id.get(vep.tracking_issue_id, ""))
+        related_impl_by_vep[vep.tracking_issue_id] = {
+            pr_num
+            for pr_num in listed | cross_referenced
+            if ownership.get(pr_num, (None, False))[0] != vep.tracking_issue_id
+        }
 
     impl_by_vep: dict[int, list[dict[str, Any]]] = {}
     for pr_num, pr in kubevirt_impl_prs_by_number.items():
@@ -250,31 +293,78 @@ def build_vep_summary_table(
                 "_base_ref": m.get("base_ref"),
             })
 
+    # ---- Proposal-PR ownership (same reciprocity model as impl PRs) ----
+    # The PR's own tracking-issue reference and the tracker's enumerated
+    # proposal-PR list reconcile exactly like impl PRs: both sides matching
+    # wins, the PR's own declaration beats a foreign listing, and a tracker
+    # listing with nothing competing owns a PR that declares nothing (an
+    # unfilled template whose only link is the tracker's own list).
+    enh_self_refs: dict[int, int | None] = {}
+    enh_candidates: dict[int, list[int]] = {}
+    for pr in enhancements_prs:
+        if not isinstance(pr, dict) or not pr.get("number"):
+            continue
+        enh_self_refs[pr["number"]] = pr.get("vep_issue_number")
+        if pr.get("vep_issue_candidates"):
+            enh_candidates[pr["number"]] = pr["vep_issue_candidates"]
+    proposal_ownership = resolve_proposal_pr_ownership(
+        issue_bodies_by_id, enh_self_refs,
+        known_issues=known_issue_numbers, pr_candidates=enh_candidates,
+    )
+
+    proposal_by_vep: dict[int, list[dict[str, Any]]] = {}
+    for pr_num, (owner, _conflict) in proposal_ownership.items():
+        if owner is None:
+            continue
+        enh_pr = enhancements_by_number.get(pr_num)
+        if enh_pr is None:
+            continue  # not indexed: widened below with fetched metadata
+        proposal_by_vep.setdefault(owner, []).append({
+            "number": pr_num,
+            "url": f"https://github.com/kubevirt/enhancements/pull/{pr_num}",
+            "_state": enh_pr.get("state"),
+            "_merged_at": enh_pr.get("merged_at"),
+        })
+
+    # Widen: tracker-listed proposal PRs absent from the enhancements index
+    # (a short listing) get their metadata fetched so the same cycle filter
+    # applies to them.
+    widened_proposals = [
+        (pr_num, owner)
+        for pr_num, (owner, _conflict) in proposal_ownership.items()
+        if owner is not None and pr_num not in enhancements_by_number
+    ]
+    if widened_proposals:
+        prop_fetcher = proposal_pr_metadata_fetcher
+        if prop_fetcher is None:
+            from services.indexer import fetch_pr_metadata_by_number
+
+            def _fetch_proposal_meta(nums: list[int]) -> dict[int, dict[str, Any]]:
+                return fetch_pr_metadata_by_number(nums, owner="kubevirt", repo="enhancements")
+
+            prop_fetcher = _fetch_proposal_meta
+        prop_meta = prop_fetcher(sorted({pr_num for pr_num, _ in widened_proposals}))
+        for pr_num, owner in widened_proposals:
+            m = prop_meta.get(pr_num, {})
+            proposal_by_vep.setdefault(owner, []).append({
+                "number": pr_num,
+                "url": f"https://github.com/kubevirt/enhancements/pull/{pr_num}",
+                "_state": m.get("state"),
+                "_merged_at": m.get("merged_at"),
+            })
+
     table_rows = []
 
     for vep in veps:
-        # Proposal PRs: attribute strictly by the PR's own tracking-issue
-        # reference (one PR -> one VEP). vep_issue_number is set at index time
-        # by the hardened extractor; title / issue-body scanning is not used.
-        proposal_pr_numbers = {
-            pr.get("number")
-            for pr in enhancements_prs
-            if pr.get("vep_issue_number") == vep.tracking_issue_id and pr.get("number")
-        }
+        # Proposal PRs from the precomputed one-PR-one-VEP ownership map.
+        proposal_prs = [dict(p) for p in proposal_by_vep.get(vep.tracking_issue_id, [])]
+        proposal_prs = sorted(proposal_prs, key=lambda p: p["number"])
 
-        # Build proposal PRs list with URLs and state/merged_at for filtering
-        proposal_prs = []
-        for pr_num in sorted(proposal_pr_numbers):
-            enh_pr = enhancements_by_number.get(pr_num, {})
-            state = enh_pr.get("state", "")
-            merged_at = enh_pr.get("merged_at")
-            if state == "closed" and not merged_at:
-                continue
-            proposal_prs.append({
-                "number": pr_num,
-                "url": f"https://github.com/kubevirt/enhancements/pull/{pr_num}",
-                "_merged_at": merged_at,
-            })
+        # Drop closed-unmerged proposal PRs (abandoned/superseded)
+        proposal_prs = [
+            p for p in proposal_prs
+            if not ((p.get("_state") or "").lower() == "closed" and not p.get("_merged_at"))
+        ]
 
         # Filter out proposal PRs merged before the current release cycle
         cycle_start_date_str = indexed_context.get("cycle_start_date")
@@ -381,6 +471,14 @@ def build_vep_summary_table(
         # Strip internal fields before output
         impl_prs = [{"number": p["number"], "url": p["url"]} for p in impl_prs]
 
+        # Related impl PRs: PRs the tracker links but the ownership
+        # resolution does not place on it (cross-referenced or owned by
+        # another tracker).
+        related_impl_prs = [
+            {"number": pr_num, "url": f"https://github.com/kubevirt/kubevirt/pull/{pr_num}"}
+            for pr_num in sorted(related_impl_by_vep.get(vep.tracking_issue_id, set()))
+        ]
+
         # Get urgency level
         urgency, urgency_color = get_urgency_level(vep)
 
@@ -390,6 +488,7 @@ def build_vep_summary_table(
             "title": vep.title[:50] if vep.title else "",  # Truncate for readability
             "proposal_prs": proposal_prs,
             "impl_prs": impl_prs,
+            "related_impl_prs": related_impl_prs,
             "urgency": urgency,
             "urgency_color": urgency_color,
             "status_comment": status_comment(vep),

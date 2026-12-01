@@ -23,7 +23,10 @@ from config.config import (
     KNOWN_SIGS,
 )
 from nodes.analyze_combined import classify_prs_by_release
-from services.attribution import resolve_impl_pr_ownership
+from services.attribution import (
+    resolve_impl_pr_ownership,
+    resolve_proposal_pr_ownership,
+)
 from services.indexer import _is_bot_login, _parse_iso_datetime, create_indexed_context
 from services.release_membership import ReleaseBoundary, release_boundary
 from services.utils import log
@@ -899,14 +902,6 @@ def fetch_veps_node(state: VEPState) -> Any:
             if match:
                 vep_files_by_number[int(match.group(1))] = vep_file
 
-    # Build enhancements PR lookup by VEP issue number (for proposal PRs)
-    enhancements_prs = indexed_context.get("enhancements_prs", [])
-    enhancements_prs_by_vep = {}
-    for pr in enhancements_prs:
-        if isinstance(pr, dict) and pr.get("vep_issue_number"):
-            vep_num = pr["vep_issue_number"]
-            enhancements_prs_by_vep.setdefault(vep_num, []).append(pr)
-
     # Build kubevirt PR lookup for enriching implementation PRs with merge status
     prs_index = indexed_context.get("prs_index", [])
     kubevirt_prs_by_number = {}
@@ -915,6 +910,75 @@ def fetch_veps_node(state: VEPState) -> Any:
             kubevirt_prs_by_number[pr["number"]] = pr
 
     log(f"Indexed context loaded: {len(board_veps)} board VEPs, {len(issues_by_number)} issues, {len(vep_files_by_number)} VEP files, {len(kubevirt_prs_by_number)} kubevirt PRs", node="fetch_veps")
+
+    # ---- Precompute PR ownership (one PR -> one VEP) ----
+    # Tracker bodies come from the board query (the reliable transport, same
+    # content as the issue) with the issue index as fallback. Board keys may
+    # be int (in-memory) or str (after a JSON cache round-trip), so look up
+    # both, as the other board readers do. Removed / Complete items are
+    # skipped below, exactly as _create_vep_from_board_item skips them, so a
+    # PR listed by both a removed and a live tracker is not ambiguous.
+    issue_bodies_by_id: dict[int, str] = {}
+    for issue_number_key in board_veps:
+        try:
+            tracker_id = int(issue_number_key)
+        except (TypeError, ValueError):
+            continue
+        board_vep = board_veps.get(tracker_id) or board_veps.get(str(tracker_id))
+        if (board_vep or {}).get("fields", {}).get("Status") in ("Removed from Milestone", "Complete"):
+            continue
+        issue = issues_by_number.get(tracker_id)
+        issue_bodies_by_id[tracker_id] = (
+            (board_vep or {}).get("body")
+            or (issue or {}).get("body")
+            or (issue or {}).get("body_preview")
+            or ""
+        )
+
+    # The tracker issues that exist, from the issue index plus the board: a
+    # reference naming one of these is a declaration, anything else (e.g. a
+    # kubevirt PR number) is not.
+    known_issue_numbers: set[int] = set(issues_by_number.keys())
+    for key in board_veps:
+        try:
+            known_issue_numbers.add(int(key))
+        except (TypeError, ValueError):
+            continue
+
+    pr_self_refs: dict[int, int | None] = {}
+    pr_candidates: dict[int, list[int]] = {}
+    for pr_num, pr_data in kubevirt_prs_by_number.items():
+        pr_self_refs[pr_num] = pr_data.get("vep_issue_number")
+        if pr_data.get("vep_issue_candidates"):
+            pr_candidates[pr_num] = pr_data["vep_issue_candidates"]
+    ownership = resolve_impl_pr_ownership(
+        issue_bodies_by_id, pr_self_refs,
+        known_issues=known_issue_numbers, pr_candidates=pr_candidates,
+    )
+
+    # Proposal-PR ownership: same reciprocity model, so the state's
+    # enhancement_prs agree with the summary table (a tracker listing with
+    # nothing competing owns a PR that declares nothing).
+    enhancements_prs = indexed_context.get("enhancements_prs", [])
+    enhancements_by_number = {
+        pr["number"]: pr for pr in enhancements_prs
+        if isinstance(pr, dict) and pr.get("number")
+    }
+    enh_self_refs: dict[int, int | None] = {}
+    enh_candidates: dict[int, list[int]] = {}
+    for pr_num, pr in enhancements_by_number.items():
+        enh_self_refs[pr_num] = pr.get("vep_issue_number")
+        if pr.get("vep_issue_candidates"):
+            enh_candidates[pr_num] = pr["vep_issue_candidates"]
+    proposal_ownership = resolve_proposal_pr_ownership(
+        issue_bodies_by_id, enh_self_refs,
+        known_issues=known_issue_numbers, pr_candidates=enh_candidates,
+    )
+    enhancements_prs_by_vep: dict[int, list[dict[str, Any]]] = {}
+    for pr_num, (owner, _conflict) in proposal_ownership.items():
+        if owner is None or pr_num not in enhancements_by_number:
+            continue
+        enhancements_prs_by_vep.setdefault(owner, []).append(enhancements_by_number[pr_num])
 
     # Create VEPInfo objects from board VEPs
     discovered_veps = []
@@ -969,7 +1033,17 @@ def fetch_veps_node(state: VEPState) -> Any:
             # Also add implementation PRs discovered via vep_issue_number in prs_index
             existing_pr_numbers = {pr.number for pr in vep_info.implementation_prs}
             for pr_data in prs_index:
-                if isinstance(pr_data, dict) and pr_data.get("vep_issue_number") == issue_number:
+                if not isinstance(pr_data, dict):
+                    continue
+                # A PR belongs here when it declares this tracker - either via
+                # its highest-priority reference or via any candidate that
+                # names this tracker (a garbage first candidate must not hide
+                # a later one that names this tracker).
+                declares = (
+                    pr_data.get("vep_issue_number") == issue_number
+                    or issue_number in (pr_data.get("vep_issue_candidates") or [])
+                )
+                if declares:
                     pr_num = pr_data.get("number")
                     pr_url = pr_data.get("html_url") or pr_data.get("url", "")
                     # Skip enhancements PRs (they are proposal PRs, not implementation PRs)
@@ -1074,12 +1148,21 @@ def fetch_veps_node(state: VEPState) -> Any:
                     )
                     vep_info.implementation_prs.append(pr)
 
-            # Populate enhancement PRs (proposal PRs from kubevirt/enhancements)
+            # Populate enhancement PRs (proposal PRs from kubevirt/enhancements),
+            # with the same cycle scoping as the summary table: closed-unmerged
+            # and pre-cycle merged proposals are not current-cycle work.
             try:
                 issue_num_int = int(issue_number)
             except (ValueError, TypeError):
                 issue_num_int = issue_number
+            cycle_start_date_str = indexed_context.get("cycle_start_date")
             for pr_data in enhancements_prs_by_vep.get(issue_num_int, []):
+                pr_state = (pr_data.get("state") or "unknown").lower()
+                merged_at_str = pr_data.get("merged_at")
+                if pr_state == "closed" and not merged_at_str:
+                    continue
+                if cycle_start_date_str and merged_at_str and str(merged_at_str)[:10] <= cycle_start_date_str:
+                    continue
                 now = datetime.now(UTC)
                 created = now
                 updated = now
@@ -1089,11 +1172,10 @@ def fetch_veps_node(state: VEPState) -> Any:
                         created = datetime.fromisoformat(pr_data["created_at"])
                     if pr_data.get("updated_at"):
                         updated = datetime.fromisoformat(pr_data["updated_at"])
-                    if pr_data.get("merged_at"):
-                        merged_at = datetime.fromisoformat(pr_data["merged_at"])
+                    if merged_at_str:
+                        merged_at = datetime.fromisoformat(str(merged_at_str))
                 except (ValueError, AttributeError):
                     pass
-                pr_state = (pr_data.get("state") or "unknown").lower()
                 pr = PRInfo(
                     number=pr_data.get("number"),
                     title=pr_data.get("title", ""),
@@ -1124,30 +1206,9 @@ def fetch_veps_node(state: VEPState) -> Any:
     # prs_index self-references, and title-based vep_to_pr_mappings - with no
     # cross-VEP dedup. The same impl PR can be enumerated by more than one
     # tracking issue's body (e.g. both VEP 25's and VEP 416's issues linking
-    # PR #18750), which double-lists it across VEPs. Reuse the same
-    # reconciliation nodes/alert_formatting.py applies to the clean summary
-    # table so the two call sites can't drift apart.
-    # Tracker bodies come from the board query (the reliable transport, same
-    # content as the issue) with the issue index as fallback. Board keys may
-    # be int (in-memory) or str (after a JSON cache round-trip), so look up
-    # both, as the other board readers do.
-    issue_bodies_by_id = {}
-    for vep_info in discovered_veps:
-        board_vep = (board_veps.get(vep_info.tracking_issue_id)
-                     or board_veps.get(str(vep_info.tracking_issue_id)))
-        issue = issues_by_number.get(vep_info.tracking_issue_id)
-        issue_bodies_by_id[vep_info.tracking_issue_id] = (
-            (board_vep or {}).get("body")
-            or (issue or {}).get("body")
-            or (issue or {}).get("body_preview")
-            or ""
-        )
-    pr_self_refs = {
-        pr_num: pr_data.get("vep_issue_number")
-        for pr_num, pr_data in kubevirt_prs_by_number.items()
-    }
-    ownership = resolve_impl_pr_ownership(issue_bodies_by_id, pr_self_refs)
-
+    # PR #18750), which double-lists it across VEPs. The ownership map was
+    # precomputed above the loop (same reconciliation the summary table
+    # applies) so the two call sites can't drift apart.
     for vep_info in discovered_veps:
         reconciled_prs = []
         for pr in vep_info.implementation_prs:
@@ -1155,7 +1216,10 @@ def fetch_veps_node(state: VEPState) -> Any:
             if owner == vep_info.tracking_issue_id or (owner is None and not conflict):
                 reconciled_prs.append(pr)
             else:
-                reason = f"owned by VEP #{owner}" if owner is not None else "ambiguous cross-issue attribution"
+                reason = (
+                    f"owned by VEP #{owner}" if owner is not None
+                    else "declares a tracker off this board or ambiguous cross-issue attribution"
+                )
                 log(f"VEP {vep_info.name}: dropping impl PR #{pr.number} ({reason}, reconciliation)",
                     node="fetch_veps")
         if len(reconciled_prs) != len(vep_info.implementation_prs):

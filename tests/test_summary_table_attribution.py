@@ -96,8 +96,11 @@ def _rows_by_vep(veps):
     return {r["vep_number"]: r for r in rows}
 
 
-def _rows(veps, context, fetcher=None):
-    rows = build_vep_summary_table(veps, indexed_context=context, pr_metadata_fetcher=fetcher)
+def _rows(veps, context, fetcher=None, proposal_fetcher=None):
+    rows = build_vep_summary_table(
+        veps, indexed_context=context,
+        pr_metadata_fetcher=fetcher, proposal_pr_metadata_fetcher=proposal_fetcher,
+    )
     return {r["vep_number"]: r for r in rows}
 
 
@@ -402,6 +405,33 @@ def test_tracker_listed_proposal_pr_without_self_ref_is_owned():
         issues_index=[{"number": 416, "body": TRACKER_416_BODY}],
     )
     rows = _rows([_vep(416, "vep-0416", "VEP 416")], context)
+    assert _numbers(rows[416]["proposal_prs"]) == {527}
+
+
+def test_widen_fetches_tracker_listed_proposal_pr_missing_from_the_index():
+    """A tracker-listed proposal PR absent from the enhancements index (a
+    short listing) is fetched and included, through the same cycle filter:
+    the long-merged listing is dropped as pre-cycle, the open one kept. The
+    tracker-listed impl PR is served from prs_index, so only the proposal
+    side widens."""
+    context = _context(
+        enhancements_prs=[],
+        prs_index=[_kv_pr(18750, 25)],
+        issues_index=[{"number": 416, "body": TRACKER_416_BODY}],
+    )
+
+    def fake_proposal_fetcher(nums):
+        assert nums == [417, 527]
+        return {
+            527: {"state": "open", "merged_at": None, "base_ref": "main"},
+            417: {"state": "closed", "merged_at": "2026-01-02T00:00:00Z", "base_ref": "main"},
+        }
+
+    def fail_impl_fetcher(nums):
+        raise AssertionError(f"impl widening must not run: {nums}")
+
+    rows = _rows([_vep(416, "vep-0416", "VEP 416")], context,
+                 fetcher=fail_impl_fetcher, proposal_fetcher=fake_proposal_fetcher)
     assert _numbers(rows[416]["proposal_prs"]) == {527}
 
 
