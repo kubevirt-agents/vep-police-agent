@@ -143,6 +143,48 @@ def test_reconciliation_tracker_body_comes_from_the_board_query(monkeypatch, boa
     assert {pr.number for pr in vep_416.implementation_prs} == set()
 
 
+def _single_tracker_context(board_key, pr, mappings=None):
+    return {
+        "current_release": "v1.11",
+        "board_veps": {board_key(4242): _board_item("VEP 4242: Foo", [])},
+        "issues_index": [_issue(4242, "VEP 4242: Foo", "no PR list here")],
+        "vep_files_index": [],
+        "enhancements_prs": [],
+        "prs_index": [pr],
+        "vep_to_pr_mappings": mappings or {},
+    }
+
+
+def test_vep_mention_alone_does_not_attribute_an_impl_pr(monkeypatch):
+    """A kubevirt PR that only mentions the VEP in its title (no tracker
+    declaration, not listed by the tracker) is not the VEP's implementation:
+    the attribution layer's PR sets are the only PR facts. The title/body
+    vep_to_pr_mappings used to attach such PRs to the analysis input."""
+    mention = _pr(424500, vep_issue_number=None)
+    mention["title"] = "vep-4242: unrelated cleanup"
+    context = _single_tracker_context(int, mention, mappings={"4242": [mention]})
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: context)
+
+    result = fetch_veps_module.fetch_veps_node({})
+
+    assert {pr.number for pr in _by_tracking_id(result["veps"], 4242).implementation_prs} == set()
+
+
+@pytest.mark.parametrize("board_key", [int, str], ids=["int-keys", "str-keys"])
+def test_self_declared_impl_pr_attributed_for_any_board_key_type(monkeypatch, board_key):
+    """A PR declaring its tracker belongs to the VEP whether the board keys
+    are int (a freshly built index) or str (the JSON index-cache round-trip
+    every cached cycle reads)."""
+    context = _single_tracker_context(board_key, _pr(424501, vep_issue_number=4242))
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: context)
+
+    result = fetch_veps_module.fetch_veps_node({})
+
+    assert {pr.number for pr in _by_tracking_id(result["veps"], 4242).implementation_prs} == {424501}
+
+
 def _pr_with_candidates(number, vep_issue_number, candidates):
     pr = _pr(number, vep_issue_number)
     pr["vep_issue_candidates"] = candidates

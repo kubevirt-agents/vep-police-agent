@@ -73,9 +73,17 @@ def _indexed_context():
     }
 
 
+def _llm(llm_response):
+    """The batch call answers llm_response; any other call (the comment
+    rewrite) gets an empty answer of the model it asks for."""
+    def invoke(op_name, context, system_prompt, user_prompt, response_model, use_tools=False):
+        return llm_response if response_model is AnalyzeAttentionResponse else response_model()
+    return invoke
+
+
 def _run(veps, llm_response):
     with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
-         patch("nodes.analyze_combined.invoke_llm_check", return_value=llm_response):
+         patch("nodes.analyze_combined.invoke_llm_check", side_effect=_llm(llm_response)):
         return analyze_combined_node({"veps": veps, "last_check_times": {}})
 
 
@@ -90,7 +98,8 @@ def test_llm_attention_merged_onto_correct_vep_by_id():
                 tracking_issue_id=1,
                 attention=VEPAttention(
                     attention_level=AttentionLevel.WATCH,
-                    health_summary="Watch vep-0001.",
+                    health_summary="No implementation PRs yet.",
+                    suggested_action="owner to open the implementation PRs",
                     phase="development",
                 ),
             ),
@@ -112,7 +121,7 @@ def test_llm_attention_merged_onto_correct_vep_by_id():
 
     updated = {v.tracking_issue_id: v for v in result["veps"]}
     assert updated[1].analysis["attention"]["attention_level"] == "watch"
-    assert updated[1].analysis["attention"]["health_summary"] == "Watch vep-0001."
+    assert updated[1].analysis["attention"]["health_summary"] == "No implementation PRs yet."
     assert updated[2].analysis["attention"]["attention_level"] == "watch"
     assert updated[2].analysis["attention"]["computed_level"] == "watch"
 

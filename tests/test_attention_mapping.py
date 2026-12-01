@@ -75,21 +75,13 @@ class TestGetUrgencyLevel:
 
 
 class TestStatusComment:
-    def test_renders_health_summary_and_top_reason(self):
-        vep = _vep(analysis={"attention": _attention(
-            "needs_attention",
-            reasons=[{"kind": "activity", "text": "Stale for 15 days."}],
-            health_summary="Proposal PR stalled.",
-        )})
-        comment = status_comment(vep)
-        assert "Proposal PR stalled." in comment
-        assert "Stale for 15 days." in comment
-
     def test_stale_vep_has_no_stale_marker(self):
         vep = _vep(analysis={"attention": _attention("needs_attention", days_since_human_activity=10)})
         assert "[STALE]" not in status_comment(vep)
 
-    def test_appends_next_step_from_suggested_action(self):
+    def test_renders_the_fact_then_the_next_step(self):
+        # The reasons stay in the attention object: the comment is the one
+        # fact plus the next step, never the summary repeated as a reason.
         vep = _vep(analysis={"attention": _attention(
             "watch",
             reasons=[{"kind": "review", "text": "No review for 20 days."}],
@@ -97,8 +89,17 @@ class TestStatusComment:
             suggested_action="reviewer to review the proposal PR.",
         )})
         assert status_comment(vep) == (
-            "Proposal PR waiting on review. - No review for 20 days. "
-            "Next: reviewer to review the proposal PR."
+            "Proposal PR waiting on review. Next: reviewer to review the proposal PR."
+        )
+
+    def test_code_written_comment_is_marked_auto(self):
+        attention = _attention("watch", health_summary="No proposal for the targeted stage yet.",
+                               suggested_action="owner to open a proposal for the targeted stage")
+        attention["comment_source"] = "auto"
+        vep = _vep(analysis={"attention": attention})
+        assert status_comment(vep) == (
+            "(auto) No proposal for the targeted stage yet. "
+            "Next: owner to open a proposal for the targeted stage."
         )
 
     def test_no_next_step_without_suggested_action(self):
