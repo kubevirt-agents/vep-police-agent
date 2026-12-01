@@ -16,6 +16,7 @@ from services.attribution import (
     resolve_proposal_pr_ownership,
     split_enumerated_impl_prs,
 )
+from services.comment_contract import render_comment
 from services.indexer import create_indexed_context
 from services.release_membership import release_boundary
 from services.utils import log
@@ -38,6 +39,21 @@ def _to_merged_date(merged_at: Any) -> date | None:
         return datetime.fromisoformat(text).date()
     except (ValueError, TypeError):
         return None
+
+
+def _public_pr_entry(p: dict[str, Any]) -> dict[str, Any]:
+    """A summary-table row's PR entry: number and url for every consumer,
+    plus the state metadata a board PR the VEP data lacks (widened by this
+    table) carries into its fact sheet."""
+    entry = {"number": p["number"], "url": p["url"]}
+    state = str(p.get("_state") or "").lower()
+    if state:
+        entry["state"] = state
+        if state == "merged":
+            merged_date = _to_merged_date(p.get("_merged_at"))
+            if merged_date is not None:
+                entry["merged_on"] = merged_date.isoformat()
+    return entry
 
 
 # Attention level -> (urgency text, color). Keeps the RED/YELLOW/GREEN color
@@ -75,9 +91,10 @@ def get_urgency_level(vep: Any) -> tuple[str, str]:
 def status_comment(vep: Any) -> str:
     """Render a board/table status comment from a VEP's attention assessment.
 
-    Format: "<health_summary> - <top reason>", then "Next: <role> to <action>."
-    when the assessment has a suggested_action. Falls back gracefully when
-    analysis/attention data is missing.
+    Format (services.comment_contract): "<health_summary>. Next: <role> to
+    <action>.", prefixed "(auto)" when code wrote it. The attention reasons
+    stay in the assessment - repeating them made every comment say its fact
+    twice. Falls back gracefully when analysis/attention data is missing.
     """
     if not hasattr(vep, 'analysis') or not vep.analysis:
         return "No analysis available"
@@ -86,20 +103,21 @@ def status_comment(vep: Any) -> str:
     if not attention:
         return "No attention assessment"
 
-    comment = attention.get("health_summary") or "No summary"
+    return render_comment(attention.get("health_summary") or "No summary",
+                          attention.get("suggested_action"),
+                          auto=attention.get("comment_source") == "auto")
 
-    reasons = attention.get("attention_reasons") or []
-    if reasons:
-        top_reason = reasons[0].get("text", "")
-        if top_reason and top_reason not in comment:
-            comment = f"{comment} - {top_reason}"
 
-    # The LLM writes the action as a sentence with its own trailing period.
-    action = (attention.get("suggested_action") or "").strip().rstrip(".")
-    if action:
-        comment = f"{comment} Next: {action}."
-
-    return comment
+def row_verdict(vep: Any) -> dict[str, Any]:
+    """The verdict columns of a summary-table row, from the VEP's attention."""
+    urgency, urgency_color = get_urgency_level(vep)
+    attention = (vep.analysis or {}).get("attention") or {} if hasattr(vep, 'analysis') else {}
+    return {
+        "urgency": urgency,
+        "urgency_color": urgency_color,
+        "status_comment": status_comment(vep),
+        "escalate": attention.get("attention_level") == "needs_attention",
+    }
 
 
 def build_vep_summary_table(
@@ -127,14 +145,17 @@ def build_vep_summary_table(
             "vep_number": int,
             "vep_name": str,
             "title": str,
-            "proposal_prs": [{"number": int, "url": str}],
-            "impl_prs": [{"number": int, "url": str}],
+            "proposal_prs": [{"number": int, "url": str, "state": str,
+                              "merged_on": str (merged only)}],
+            "impl_prs": [{"number": int, "url": str, "state": str,
+                          "merged_on": str (merged only)}],
             "related_impl_prs": [{"number": int, "url": str}] (kubevirt PRs the
                 tracker links but does not own: cross-referenced or owned by
                 another tracker),
             "urgency": str (RED/YELLOW/GREEN),
             "urgency_color": str,
-            "status_comment": str (from the VEP's attention health_summary/reasons),
+            "status_comment": str (the board comment from the VEP's attention:
+                health_summary plus the Next step),
             "escalate": bool
         }
     """
@@ -383,8 +404,9 @@ def build_vep_summary_table(
                 log(f"VEP {vep.name}: filtered {removed} pre-cycle proposal PR(s) (cycle start: {cycle_start_date_str})",
                     node="alert_formatting")
 
-        # Strip internal fields from proposal PRs
-        proposal_prs = [{"number": p["number"], "url": p["url"]} for p in proposal_prs]
+        # Strip internal fields, keeping the state metadata a board PR the
+        # VEP data lacks carries into its fact sheet
+        proposal_prs = [_public_pr_entry(p) for p in proposal_prs]
 
         # Implementation PRs: from the precomputed one-PR-one-VEP ownership map.
         impl_prs = [dict(p) for p in impl_by_vep.get(vep.tracking_issue_id, [])]
@@ -468,8 +490,9 @@ def build_vep_summary_table(
                     f"(boundary: {boundary.cutoff.isoformat()})",
                     node="alert_formatting")
 
-        # Strip internal fields before output
-        impl_prs = [{"number": p["number"], "url": p["url"]} for p in impl_prs]
+        # Strip internal fields, keeping the state metadata a board PR the
+        # VEP data lacks carries into its fact sheet
+        impl_prs = [_public_pr_entry(p) for p in impl_prs]
 
         # Related impl PRs: PRs the tracker links but the ownership
         # resolution does not place on it (cross-referenced or owned by
@@ -479,9 +502,6 @@ def build_vep_summary_table(
             for pr_num in sorted(related_impl_by_vep.get(vep.tracking_issue_id, set()))
         ]
 
-        # Get urgency level
-        urgency, urgency_color = get_urgency_level(vep)
-
         table_rows.append({
             "vep_number": vep.tracking_issue_id,
             "vep_name": vep.name,
@@ -489,13 +509,7 @@ def build_vep_summary_table(
             "proposal_prs": proposal_prs,
             "impl_prs": impl_prs,
             "related_impl_prs": related_impl_prs,
-            "urgency": urgency,
-            "urgency_color": urgency_color,
-            "status_comment": status_comment(vep),
-            "escalate": (
-                vep.analysis.get("attention", {}).get("attention_level") == "needs_attention"
-                if hasattr(vep, 'analysis') and vep.analysis else False
-            ),
+            **row_verdict(vep),
         })
 
     # Log summary statistics (detailed table is logged in analyze_combined)

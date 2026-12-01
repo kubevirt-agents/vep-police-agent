@@ -71,6 +71,10 @@ class VEPAttention(BaseModel):
     # The deterministic anchor and the counted move (code-owned fields).
     computed_level: AttentionLevel | None = None
     level_move: LevelMove | None = None
+    # Who wrote health_summary + suggested_action (code-owned): the LLM, the
+    # LLM's rewrite after a failed validation, or the "(auto)" code template
+    # (services.comment_contract).
+    comment_source: Literal["llm", "llm_retry", "auto"] | None = None
 
 
 class CheckResponse(BaseModel):
@@ -102,6 +106,18 @@ class VEPAttentionUpdate(BaseModel):
     """
     tracking_issue_id: int
     attention: VEPAttention
+
+
+class CommentRewrite(BaseModel):
+    """A rewritten board comment for one VEP whose comment failed validation."""
+    tracking_issue_id: int
+    health_summary: str
+    suggested_action: str
+
+
+class CommentRewriteResponse(BaseModel):
+    """Response model for the one batched board-comment rewrite call."""
+    comments: list[CommentRewrite] = Field(default_factory=list)
 
 
 class AnalyzeAttentionResponse(BaseModel):

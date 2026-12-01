@@ -12,7 +12,20 @@ from typing import Any
 from pydantic import ValidationError
 
 from config.config import ANALYZE_USE_TOOLS
-from nodes.alert_formatting import build_markdown_table, build_vep_summary_table
+from nodes.alert_formatting import (
+    build_markdown_table,
+    build_vep_summary_table,
+    row_verdict,
+)
+from nodes.check_compliance import COMPLIANCE_FIELDS
+from services.comment_contract import (
+    COMMENT_RULES,
+    auto_comment,
+    build_fact_sheet,
+    person_logins,
+    render_comment,
+    validate_comment,
+)
 from services.indexer import create_indexed_context, is_blocking_label, is_bot_login
 from services.llm_helper import invoke_llm_check
 from services.release_membership import (
@@ -23,6 +36,7 @@ from services.release_membership import (
 from services.response_models import (
     AnalyzeAttentionResponse,
     AttentionLevel,
+    CommentRewriteResponse,
     VEPAttention,
 )
 from services.urgency import (
@@ -234,6 +248,7 @@ def _apply_level_protocol(vep, update, prev_attention: dict[str, Any] | None,
     if delta == 0:
         attention = update.attention.model_dump(mode="json")
         attention["computed_level"] = det_level
+        attention["comment_source"] = "llm"
         _set_vep_attention(vep, attention)
         return
 
@@ -269,6 +284,7 @@ def _apply_level_protocol(vep, update, prev_attention: dict[str, Any] | None,
     attention["attention_level"] = _STEP_LEVEL[_LEVEL_STEP[det_level] + delta]
     attention["computed_level"] = det_level
     attention["level_move"] = {"direction": delta, "reason_code": reason_code, "applied": True}
+    attention["comment_source"] = "llm"
     _set_vep_attention(vep, attention)
     log(f"{vep.name}: LLM moved the level {det_level} -> {attention['attention_level']} "
         f"({reason_code})", node="analyze_combined")
@@ -359,7 +375,10 @@ def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None,
     carry them as quoted facts. The prior `analysis` (including the
     previous urgency) is stripped as well: previous levels are change-
     detection state for the code, never prompt context - feeding them
-    back invites the model to defend its own past verdicts.
+    back invites the model to defend its own past verdicts. The
+    compliance context keeps only the facts check_compliance fetches:
+    state caches written before it stopped fetching PR lists still carry
+    them, and PR facts come from the attribution layer alone.
 
     Related VEPs become one line each; `computed_states` (tracking id ->
     computed level and its first fact, this cycle) adds the level of every
@@ -367,6 +386,9 @@ def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None,
     """
     d = vep.model_dump(mode='json')
     d.pop("analysis", None)
+    compliance = (d.get("context") or {}).get("compliance")
+    if compliance:
+        d["context"]["compliance"] = {k: v for k, v in compliance.items() if k in COMPLIANCE_FIELDS}
     d["related_veps"] = [
         _related_line(related, (computed_states or {}).get(related.tracking_issue_id))
         for related in vep.related_veps
@@ -397,6 +419,113 @@ def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None,
     return d
 
 
+_REWRITE_SYSTEM_PROMPT = f"""You rewrite VEP project-board comments that failed validation.
+
+Each item gives a VEP's fact_sheet, its attention level with the reasons behind it, the
+rejected comment and the exact rules it broke. For EVERY item return its tracking_issue_id
+with a new health_summary and suggested_action that fix every violation and still explain
+the attention level.
+
+{COMMENT_RULES}"""
+
+
+def _enforce_comment_contract(veps, computed_attention: dict[int, dict[str, Any]],
+                              fact_sheets: dict[int, dict[str, Any]]) -> None:
+    """Make every VEP's board comment satisfy the contract (services.comment_contract).
+
+    LLM comments are validated in code. The failed ones go back to the LLM
+    once, in one call, with their violations. A comment that still fails -
+    or one whose text came from code (the LLM dropped the VEP, its level
+    move was rejected or held, the landed shortcut reset it) - is replaced
+    by the "(auto)" template built from the computed verdict and the fact
+    sheet. Levels are never touched here.
+    """
+    logins = {vep.tracking_issue_id: person_logins(vep) for vep in veps}
+    llm_written = 0
+    failed: dict[int, list[str]] = {}
+    for vep in veps:
+        attention = vep.analysis["attention"]
+        if attention.get("comment_source") != "llm":
+            continue
+        llm_written += 1
+        comment = render_comment(attention.get("health_summary"), attention.get("suggested_action"))
+        errors = validate_comment(comment, fact_sheets[vep.tracking_issue_id], logins[vep.tracking_issue_id])
+        if errors:
+            failed[vep.tracking_issue_id] = errors
+            log(f"{vep.name}: board comment failed validation ({'; '.join(errors)}): {comment!r}",
+                node="analyze_combined", level="WARNING")
+
+    rewrites = _rewrite_comments(veps, failed, fact_sheets, logins) if failed else {}
+
+    auto = 0
+    for vep in veps:
+        vep_id = vep.tracking_issue_id
+        attention = dict(vep.analysis["attention"])
+        if vep_id in rewrites:
+            attention["health_summary"], attention["suggested_action"] = rewrites[vep_id]
+            attention["comment_source"] = "llm_retry"
+        elif attention.get("comment_source") == "llm" and vep_id not in failed:
+            continue
+        else:
+            attention["health_summary"], attention["suggested_action"] = auto_comment(
+                computed_attention[vep_id], attention, fact_sheets[vep_id])
+            attention["comment_source"] = "auto"
+            auto += 1
+        _set_vep_attention(vep, attention)
+
+    after_rewrite = len(failed) - len(rewrites)
+    log(f"Board comments: {llm_written} written by the LLM, {len(failed)} failed validation, "
+        f"{len(rewrites)} fixed by the rewrite, {auto} (auto) ({after_rewrite} after a failed "
+        f"rewrite, {auto - after_rewrite} without an LLM comment)", node="analyze_combined")
+
+
+def _rewrite_comments(veps, failed: dict[int, list[str]], fact_sheets: dict[int, dict[str, Any]],
+                      logins: dict[int, set[str]]) -> dict[int, tuple[str, str]]:
+    """One batched LLM call rewriting the failed comments. Returns the
+    rewrites that pass validation, as (health_summary, suggested_action)."""
+    items = []
+    for vep in veps:
+        if vep.tracking_issue_id not in failed:
+            continue
+        attention = vep.analysis["attention"]
+        items.append({
+            "tracking_issue_id": vep.tracking_issue_id,
+            "attention_level": attention.get("attention_level"),
+            "attention_reasons": [r.get("text") for r in attention.get("attention_reasons") or []],
+            "fact_sheet": fact_sheets[vep.tracking_issue_id],
+            "rejected_comment": render_comment(attention.get("health_summary"),
+                                               attention.get("suggested_action")),
+            "violations": failed[vep.tracking_issue_id],
+        })
+    context = {"comments": items}
+    user_prompt = f"""Rewrite these {len(items)} board comment(s):
+
+{json.dumps(context, indent=2, default=str)}
+
+Return `comments`: one {{tracking_issue_id, health_summary, suggested_action}} per item."""
+    log(f"Rewriting {len(items)} board comment(s) that failed validation", node="analyze_combined")
+    try:
+        result = invoke_llm_check("analyze_combined", context, _REWRITE_SYSTEM_PROMPT, user_prompt,
+                                  CommentRewriteResponse, use_tools=False)
+    except (RuntimeError, ValueError, TypeError, KeyError) as e:
+        log(f"Board comment rewrite failed: {e}", node="analyze_combined", level="WARNING")
+        return {}
+
+    rewrites = {}
+    for rewrite in result.comments:
+        vep_id = rewrite.tracking_issue_id
+        if vep_id not in failed:
+            continue
+        comment = render_comment(rewrite.health_summary, rewrite.suggested_action)
+        errors = validate_comment(comment, fact_sheets[vep_id], logins[vep_id])
+        if errors:
+            log(f"VEP {vep_id}: rewritten board comment still fails ({'; '.join(errors)}): {comment!r}",
+                node="analyze_combined", level="WARNING")
+            continue
+        rewrites[vep_id] = (rewrite.health_summary, rewrite.suggested_action)
+    return rewrites
+
+
 def analyze_combined_node(state: VEPState) -> Any:
     """Analyze all VEPs using their combined context data.
 
@@ -419,7 +548,10 @@ def analyze_combined_node(state: VEPState) -> Any:
          post_freeze fact - never guess the freeze state)
     4. Updates vep.analysis with combined insights and an attention verdict
        (see services.response_models.VEPAttention) - the agent steers
-       maintainer attention, it does not predict merge probability.
+       maintainer attention, it does not predict merge probability. The
+       board comment is written only from each VEP's fact sheet and checked
+       in code (services.comment_contract): failures get one batched
+       rewrite, then a code template marked "(auto)".
     5. Generates alerts for issues that need attention
     6. Determines if sheets need updating
     """
@@ -484,6 +616,7 @@ def analyze_combined_node(state: VEPState) -> Any:
     now = datetime.now(UTC)
     phase_facts = _phase_facts(indexed_context, release_deadlines, now)
     prev_attention: dict[int, dict[str, Any] | None] = {}
+    computed_attention: dict[int, dict[str, Any]] = {}
     for vep in veps:
         prior = (vep.analysis or {}) if hasattr(vep, "analysis") else {}
         # A final attention from a state-cache warm start is fresher than
@@ -496,18 +629,30 @@ def analyze_combined_node(state: VEPState) -> Any:
             # Fail visibly: a dropped computation must not render as a
             # silent green board row.
             log(f"Computed urgency failed for {vep.name}: {e}", node="analyze_combined", level="WARNING")
-            _set_vep_attention(vep, {
+            computed = {
                 "attention_level": WATCH,
                 "attention_reasons": [_reason("activity", "Computed urgency failed; defaulting to watch.")],
                 "health_summary": "Computed urgency failed.",
-                "suggested_action": None,
+                "suggested_action": "release team to check this VEP by hand",
                 "staleness": {"days_since_human_activity": None},
                 "phase": release_phase,
-                "computed_level": WATCH,
-            })
-            continue
+            }
         computed["computed_level"] = computed["attention_level"]
         _set_vep_attention(vep, computed)
+        computed_attention[vep.tracking_issue_id] = dict(vep.analysis["attention"])
+
+    # The board's PR fields do not depend on the LLM: build the summary rows
+    # first, so each VEP's fact sheet lists exactly the PRs its Proposal PRs
+    # and Impl PRs fields will show - the only PRs its comment may cite.
+    # The verdict columns are refreshed once the comments are final.
+    try:
+        vep_summary_table = build_vep_summary_table(veps, indexed_context)
+    except (RuntimeError, ValueError, TypeError, KeyError) as e:
+        log(f"Failed to build VEP summary table: {e}", node="analyze_combined", level="WARNING")
+        vep_summary_table = []
+    rows_by_vep = {row["vep_number"]: row for row in vep_summary_table}
+    fact_sheets = {vep.tracking_issue_id: build_fact_sheet(vep, rows_by_vep.get(vep.tracking_issue_id), now)
+                   for vep in veps}
 
     # Second pass of the cross-VEP context: with every computed level in
     # place, each related VEP's state line can carry it. Captured before the
@@ -559,7 +704,7 @@ GOVERNANCE MODEL (authoritative reference - anchor your reasoning to this):
 INPUT: Each VEP has raw context data from fetch nodes:
 - context.deadline: {{days_until_ef, days_until_cf, ef_passed, cf_passed, vep_merged, target_release}}
 - context.activity: {{last_issue_update, last_pr_update, days_since_update, recent_comments, recent_commits}}
-- context.compliance: {{pr_state, sig_labels, implementation_prs, template sections}}
+- context.compliance: {{sig_labels, release_labels, other_labels, template sections}}
 - context.exceptions: {{exception_issue_number, exception_issue_state, exception_labels, has_post_ef_commits}}
 - context.phase_risks: {{has_risks, phase, proposal_pr, stale_impl_prs, missing_impl_prs, days_to_deadline, risk_level}}
 - Each VEP carries "previous_release_work": one fact per impl PR that already
@@ -602,6 +747,12 @@ INPUT: Each VEP has raw context data from fetch nodes:
   measured facts (scope, silence, turn state, phase position), with the facts behind it
   and its next step. It is the rubric's verdict - the anchor your own attention_level
   must keep or move by exactly one level (see task 5).
+- Each VEP carries "fact_sheet": the facts its board comment may state (see BOARD COMMENT
+  CONTRACT) - tracker, related_veps (the only other VEPs a comment may name), board_status,
+  scope, target_stage, pending_ask_days, and the PRs the board's PR fields show
+  (proposal_prs, impl_prs), each with number and state; merged
+  ones with merged_on, open ones with turn (author | reviewer | approver | null when fully
+  approved), turn_reason, waiting_days and days_since_maintainer_engagement.
 - Each VEP carries code-computed tracker-scope signals:
   - "scope": out | committed | declared | undeclared ("unset" = not computed). "out" means
     the tracker is closed, the owner declined this release, or the targeted stage already
@@ -702,10 +853,11 @@ YOUR ANALYSIS TASKS:
    b) attention_reasons: list of {{"kind": ..., "text": ...}} - kind is one of
       temporal|review|coverage|compliance|activity|board. Be concrete (PR numbers, day
       counts) - not vague.
-   c) health_summary: ONE sentence, human-readable, suitable for a project-board comment.
-      Never include a person's name or @handle in it - refer to roles (owner, reviewer,
-      release team), like in suggested_action. The owner_statements quotes carry logins,
-      but the board comment must not repeat them. When a related VEP's state affects this
+   c) health_summary: ONE sentence of fact from the fact_sheet, human-readable, the first
+      half of the board comment (see BOARD COMMENT CONTRACT below). Never include a person's
+      name or @handle in it - refer to roles (owner, reviewer, release team), like in
+      suggested_action. The owner_statements quotes carry logins, but the board comment
+      must not repeat them. When a related VEP's state affects this
       VEP (e.g. its parent's design is stalled or contested, or a dependency is out of
       scope), say so and name it as "VEP <number>".
    d) compliance_flags: list of strings for obvious policy violations (may be empty - a
@@ -714,7 +866,8 @@ YOUR ANALYSIS TASKS:
       is exactly one of: author, reviewer, approver, owner, release team - never a name or
       @handle. Examples: "reviewer to re-review the proposal PR after the latest push",
       "owner to confirm {current_release} or drop it". The board shows it as
-      "Next: <role> to <action>." Null only when nobody needs to act.
+      "Next: <role> to <action>." Always set - when the VEP is healthy, name the step that
+      keeps it moving (e.g. the open PR's turn in the fact_sheet).
    f) staleness: {{"days_since_human_activity": int|null}} - derive it from the freshest PR
       `conversation.days_since_last_human_activity` (fall back to
       context.activity.days_since_update if no conversation data).
@@ -723,6 +876,8 @@ YOUR ANALYSIS TASKS:
       differs from computed_attention.level.
 
    This `attention` object becomes this VEP's entry in the top-level `analyses` list (see task 6).
+
+{COMMENT_RULES}
 
 6. OUTPUT FOR EACH VEP:
    Add ONE entry to the top-level `analyses` list per VEP:
@@ -783,7 +938,9 @@ and issue category - consolidate related issues into a single alert."""
 
         release_schedule = state.get("release_schedule")
         veps_data = [
-            _vep_llm_payload(vep, release_phase, boundary, computed_states) for vep in batch_veps
+            {**_vep_llm_payload(vep, release_phase, boundary, computed_states),
+             "fact_sheet": fact_sheets[vep.tracking_issue_id]}
+            for vep in batch_veps
         ]
 
         batch_context = {
@@ -813,11 +970,11 @@ For EVERY VEP:
 2. Decide attention_level (needs_attention/watch/ok): keep computed_attention.level, or
    move it exactly one level with a level_move_reason (see task 5 in the system prompt).
 3. List concrete attention_reasons (PR numbers, day counts, unaddressed change requests).
-4. Write a one-sentence health_summary suitable for a board comment, naming a related VEP as
-   "VEP <number>" when its state (related_veps) affects this one.
+4. Write a one-sentence health_summary from the fact_sheet only (BOARD COMMENT CONTRACT),
+   naming a related VEP as "VEP <number>" when its state (related_veps) affects this one.
 5. Note any obvious compliance_flags (policy checklist violations).
-6. Give one suggested_action as "<role> to <action>" (role: author, reviewer, approver,
-   owner, release team), or null when nobody needs to act.
+6. Always give one suggested_action as "<role> to <action>" (role: author, reviewer,
+   approver, owner, release team).
 7. Populate staleness from PR conversation data (fallback: context.activity.days_since_update).
 8. Add ONE entry to `analyses`: {{"tracking_issue_id": <this VEP's tracking_issue_id>,
    "attention": {{attention_level, attention_reasons, health_summary, compliance_flags,
@@ -933,6 +1090,9 @@ Return `analyses` (one entry per VEP with tracking_issue_id + attention object),
         except (ValueError, TypeError, ValidationError) as e:
             log(f"Landed shortcut failed for {vep.name}: {e}", node="analyze_combined", level="WARNING")
 
+    # Every board comment passes the contract, after the level is final.
+    _enforce_comment_contract(updated_veps, computed_attention, fact_sheets)
+
     # Determine sheets update need
     skip_monitoring = state.get("skip_monitoring", False)
     sheets_need_update = True if skip_monitoring else sheets_need_update_any
@@ -949,7 +1109,12 @@ Return `analyses` (one entry per VEP with tracking_issue_id + attention object),
         log(f"Analysis generated {len(all_alerts)} alert(s)", node="analyze_combined")
     if all_insights:
         log(f"Generated {len(all_insights)} general insight(s)", node="analyze_combined")
-    vep_summary_table = []
+    # The rows were built before the LLM ran (their PR fields feed the fact
+    # sheets); their verdict columns now take the final levels and comments.
+    veps_by_id = {vep.tracking_issue_id: vep for vep in updated_veps}
+    for row in vep_summary_table:
+        if row["vep_number"] in veps_by_id:
+            row.update(row_verdict(veps_by_id[row["vep_number"]]))
     if attention_count > 0:
         log(f"Attention assessments: {attention_count} VEP(s)", node="analyze_combined")
 
@@ -966,28 +1131,24 @@ Return `analyses` (one entry per VEP with tracking_issue_id + attention object),
         if needs_attention_veps:
             log(f"VEPs needing attention: {', '.join(needs_attention_veps)}", node="analyze_combined", level="WARNING")
 
-        # Build and log VEP summary table for visibility
-        # Also stored in state so downstream nodes (send_slack, send_email) reuse it
-        try:
-            vep_summary_table = build_vep_summary_table(updated_veps, indexed_context)
-            if vep_summary_table:
-                log("=" * 80, node="analyze_combined")
-                log("VEP SUMMARY TABLE (Post-Analysis)", node="analyze_combined")
-                log("=" * 80, node="analyze_combined")
+        # Log the VEP summary table for visibility. It is also stored in
+        # state so downstream nodes (send_slack, send_email) reuse it.
+        if vep_summary_table:
+            log("=" * 80, node="analyze_combined")
+            log("VEP SUMMARY TABLE (Post-Analysis)", node="analyze_combined")
+            log("=" * 80, node="analyze_combined")
 
-                table_text = build_markdown_table(vep_summary_table)
-                for line in table_text.split("\n"):
-                    log(line, node="analyze_combined")
+            table_text = build_markdown_table(vep_summary_table)
+            for line in table_text.split("\n"):
+                log(line, node="analyze_combined")
 
-                log("=" * 80, node="analyze_combined")
+            log("=" * 80, node="analyze_combined")
 
-                # Log attention-level summary
-                red_count = sum(1 for row in vep_summary_table if row["urgency"] == "RED")
-                yellow_count = sum(1 for row in vep_summary_table if row["urgency"] == "YELLOW")
-                green_count = sum(1 for row in vep_summary_table if row["urgency"] == "GREEN")
-                log(f"Summary: {red_count} NEEDS ATTENTION (RED), {yellow_count} WATCH (YELLOW), {green_count} OK (GREEN)", node="analyze_combined")
-        except (RuntimeError, ValueError, TypeError, KeyError) as e:
-            log(f"Failed to build VEP summary table: {e}", node="analyze_combined", level="WARNING")
+            # Log attention-level summary
+            red_count = sum(1 for row in vep_summary_table if row["urgency"] == "RED")
+            yellow_count = sum(1 for row in vep_summary_table if row["urgency"] == "YELLOW")
+            green_count = sum(1 for row in vep_summary_table if row["urgency"] == "GREEN")
+            log(f"Summary: {red_count} NEEDS ATTENTION (RED), {yellow_count} WATCH (YELLOW), {green_count} OK (GREEN)", node="analyze_combined")
 
     log(f"Sheets update needed: {sheets_need_update}", node="analyze_combined")
 

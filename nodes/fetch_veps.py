@@ -1181,16 +1181,18 @@ def fetch_veps_node(state: VEPState) -> Any:
 
             # Also add implementation PRs discovered via vep_issue_number in prs_index
             existing_pr_numbers = {pr.number for pr in vep_info.implementation_prs}
+            tracker_id = vep_info.tracking_issue_id
             for pr_data in prs_index:
                 if not isinstance(pr_data, dict):
                     continue
                 # A PR belongs here when it declares this tracker - either via
                 # its highest-priority reference or via any candidate that
                 # names this tracker (a garbage first candidate must not hide
-                # a later one that names this tracker).
+                # a later one that names this tracker). Compared as int: board
+                # keys are str after the JSON index-cache round-trip.
                 declares = (
-                    pr_data.get("vep_issue_number") == issue_number
-                    or issue_number in (pr_data.get("vep_issue_candidates") or [])
+                    pr_data.get("vep_issue_number") == tracker_id
+                    or tracker_id in (pr_data.get("vep_issue_candidates") or [])
                 )
                 if declares:
                     pr_num = pr_data.get("number")
@@ -1234,72 +1236,6 @@ def fetch_veps_node(state: VEPState) -> Any:
                             conversation=pr_data.get("conversation") or {},
                         )
                         vep_info.implementation_prs.append(pr)
-
-            # Also add implementation PRs from vep_to_pr_mappings (maps PRs by "vep-62" patterns in title/body)
-            # Note: vep_to_pr_mappings matches VEP mentions in both title AND body.
-            # Body mentions can be false positives (e.g., "depends on VEP-104" in a VEP-141 PR).
-            # Skip PRs whose title clearly indicates a DIFFERENT VEP.
-            vep_to_pr_mappings = indexed_context.get("vep_to_pr_mappings", {})
-            vep_key = str(issue_number)
-            title_vep_pattern = re.compile(r'vep[-\s#]?0*(\d+)', re.IGNORECASE)
-            for pr_data in vep_to_pr_mappings.get(vep_key, []):
-                pr_num = pr_data.get("number")
-                pr_url = pr_data.get("url", "")
-                if "enhancements" in pr_url:
-                    continue
-                # Skip backport PRs (PRs targeting non-main branches like release-1.x)
-                # vep_to_pr_mappings may lack base_ref; fall back to prs_index
-                base_ref = pr_data.get("base_ref")
-                if not base_ref and pr_num:
-                    idx = kubevirt_prs_by_number.get(pr_num)
-                    if idx:
-                        base_ref = idx.get("base_ref")
-                if base_ref and base_ref not in ("main", "master"):
-                    continue
-                # Skip if PR title references a different VEP number
-                pr_title = pr_data.get("title", "")
-                title_vep_matches = title_vep_pattern.findall(pr_title)
-                if title_vep_matches and str(issue_number) not in title_vep_matches:
-                    continue
-                if pr_num and pr_num not in existing_pr_numbers:
-                    existing_pr_numbers.add(pr_num)
-                    now = datetime.now(UTC)
-                    created = now
-                    updated = now
-                    merged_at = None
-                    try:
-                        if pr_data.get("created_at"):
-                            created = datetime.fromisoformat(pr_data["created_at"])
-                        if pr_data.get("updated_at"):
-                            updated = datetime.fromisoformat(pr_data["updated_at"])
-                        if pr_data.get("merged_at"):
-                            merged_at = datetime.fromisoformat(pr_data["merged_at"])
-                    except (ValueError, AttributeError):
-                        pass
-                    # vep_to_pr_mappings entries lack conversation/labels; fall back to prs_index
-                    conversation = pr_data.get("conversation")
-                    labels = [l for l in (pr_data.get("labels") or []) if isinstance(l, str)]
-                    is_draft = bool(pr_data.get("is_draft"))
-                    if pr_num:
-                        idx = kubevirt_prs_by_number.get(pr_num)
-                        if idx:
-                            conversation = conversation or idx.get("conversation")
-                            labels = labels or [l for l in (idx.get("labels") or []) if isinstance(l, str)]
-                            is_draft = is_draft or bool(idx.get("is_draft"))
-                    pr = PRInfo(
-                        number=pr_num,
-                        title=pr_data.get("title", f"PR #{pr_num}"),
-                        url=pr_url or f"https://github.com/kubevirt/kubevirt/pull/{pr_num}",
-                        state="merged" if pr_data.get("merged") else pr_data.get("state", "unknown"),
-                        created_at=created,
-                        updated_at=updated,
-                        author="unknown",
-                        merged_at=merged_at,
-                        labels=labels,
-                        is_draft=is_draft,
-                        conversation=conversation or {},
-                    )
-                    vep_info.implementation_prs.append(pr)
 
             # Populate enhancement PRs (proposal PRs from kubevirt/enhancements),
             # with the same cycle scoping as the summary table: closed-unmerged
@@ -1357,9 +1293,10 @@ def fetch_veps_node(state: VEPState) -> Any:
 
     # ---- Cross-VEP impl-PR reconciliation (one PR -> one VEP) ----
     # Each VEP's implementation_prs above was gathered independently per VEP:
-    # board data (per-issue body enumeration via board_vep["impl_prs"]),
-    # prs_index self-references, and title-based vep_to_pr_mappings - with no
-    # cross-VEP dedup. The same impl PR can be enumerated by more than one
+    # board data (per-issue body enumeration via board_vep["impl_prs"]) and
+    # prs_index self-references - with no cross-VEP dedup. A PR that only
+    # mentions a VEP in its title or body is never gathered: it is not
+    # attributed to it. The same impl PR can be enumerated by more than one
     # tracking issue's body (e.g. both VEP 25's and VEP 416's issues linking
     # PR #18750), which double-lists it across VEPs. The ownership map was
     # precomputed above the loop (same reconciliation the summary table

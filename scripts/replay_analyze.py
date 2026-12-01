@@ -194,6 +194,7 @@ def main() -> int:
             "phase": attention.get("phase"),
             "computed_level": attention.get("computed_level"),
             "level_move": attention.get("level_move"),
+            "comment_source": attention.get("comment_source"),
         }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
