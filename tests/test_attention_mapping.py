@@ -1,11 +1,12 @@
 """Unit tests for the WS4 attention contract - replaces merge-probability.
 
-Covers: urgency/color mapping, status comment rendering, the deterministic
-prefill/shortcut layers in analyze_combined, snapshot recording + level-
-transition anomaly detection, and VEPAttention validation.
+Covers: urgency/color mapping, status comment rendering, the landed-work
+shortcut layer in analyze_combined, snapshot recording + level-transition
+anomaly detection, and VEPAttention validation. The computed level itself
+and the LLM one-level adjustment protocol have their own files
+(test_urgency.py, test_analyze_combined_attention.py).
 """
 
-import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -13,11 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from nodes.alert_formatting import get_urgency_level, status_comment
-from nodes.analyze_combined import (
-    _apply_all_merged_shortcut,
-    _generic_fallback_attention,
-    _prefill_phase_risk_attention,
-)
+from nodes.analyze_combined import _apply_all_merged_shortcut
 from nodes.snapshot import _build_vep_record, _diff_snapshots
 from services.response_models import AttentionLevel, VEPAttention
 
@@ -149,213 +146,6 @@ class TestAllMergedShortcut:
         vep = _vep(analysis={"attention": _attention("watch")}, implementation_prs=[])
         _apply_all_merged_shortcut(vep, "development", None)
         assert vep.analysis["attention"]["attention_level"] == "watch"
-
-
-class TestPrefillPhaseRiskAttention:
-    def test_stale_proposal_near_ef_is_needs_attention_with_temporal_reason(self):
-        vep = _vep(tracking_issue_id=42, name="vep-0042", analysis=None)
-        phase_risks = [{
-            "has_risks": True,
-            "vep_id": 42,
-            "vep_name": "vep-0042",
-            "phase": "design",
-            "proposal_pr": {"number": 100, "review_count": 1, "days_since_update": 15},
-            "stale_impl_prs": [],
-            "days_to_deadline": 5,
-        }]
-
-        prefilled = _prefill_phase_risk_attention([vep], phase_risks, "design", {"fraction_through_phase": 0.9})
-
-        assert prefilled == {"vep-0042"}
-        attention = vep.analysis["attention"]
-        assert attention["attention_level"] == "needs_attention"
-        assert vep.analysis["_deterministic_attention"] is True
-        assert any(r["kind"] == "temporal" and "EF deadline" in r["text"] for r in attention["attention_reasons"])
-
-    def test_low_risk_proposal_merged_is_skipped(self):
-        vep = _vep(tracking_issue_id=7, name="vep-0007", analysis=None)
-        phase_risks = [{
-            "has_risks": True,
-            "vep_id": 7,
-            "vep_name": "vep-0007",
-            "phase": "development",
-            "proposal_merged": True,
-            "risk_level": "low",
-            "days_to_deadline": 60,
-        }]
-
-        prefilled = _prefill_phase_risk_attention([vep], phase_risks, "development", {"fraction_through_phase": 0.1})
-
-        assert prefilled == set()
-        assert vep.analysis is None
-
-    def test_proposal_merged_late_in_phase_is_needs_attention(self):
-        vep = _vep(tracking_issue_id=8, name="vep-0008", analysis=None)
-        phase_risks = [{
-            "has_risks": True,
-            "vep_id": 8,
-            "vep_name": "vep-0008",
-            "phase": "development",
-            "proposal_merged": True,
-            "risk_level": "medium",
-            "days_to_deadline": 3,
-        }]
-
-        _prefill_phase_risk_attention([vep], phase_risks, "development", {"fraction_through_phase": 0.9})
-
-        assert vep.analysis["attention"]["attention_level"] == "needs_attention"
-
-    def test_proposal_merged_early_in_phase_is_watch(self):
-        vep = _vep(tracking_issue_id=9, name="vep-0009", analysis=None)
-        phase_risks = [{
-            "has_risks": True,
-            "vep_id": 9,
-            "vep_name": "vep-0009",
-            "phase": "development",
-            "proposal_merged": True,
-            "risk_level": "medium",
-            "days_to_deadline": 40,
-        }]
-
-        _prefill_phase_risk_attention([vep], phase_risks, "development", {"fraction_through_phase": 0.2})
-
-        assert vep.analysis["attention"]["attention_level"] == "watch"
-
-
-class TestDeterministicNextStepForm:
-    """Every deterministic suggested_action is rendered verbatim as the board
-    comment's Next line, so each one must read "<role> to <action>"."""
-
-    def test_prefill_and_fallback_actions_are_role_form(self):
-        late = {"fraction_through_phase": 0.7}
-        stale_open_pr = SimpleNamespace(
-            state="open", merged=False, conversation={"days_since_last_human_activity": 15})
-        author_blocked_pr = SimpleNamespace(
-            state="open", merged=False, conversation={
-                "waiting_on": "author", "waiting_days": 30,
-                "waiting_reason": "blocked by dco-signoff: no",
-                "days_since_last_human_activity": 30,
-            })
-
-        prefill_no_impl = _vep(tracking_issue_id=11, name="vep-0011", analysis=None)
-        _prefill_phase_risk_attention([prefill_no_impl], [{
-            "has_risks": True, "vep_id": 11, "vep_name": "vep-0011", "phase": "development",
-            "proposal_merged": True, "proposal_pr": None, "stale_impl_prs": [],
-            "days_to_deadline": 10,
-        }], "development", late)
-
-        prefill_stale_proposal = _vep(tracking_issue_id=12, name="vep-0012", analysis=None)
-        _prefill_phase_risk_attention([prefill_stale_proposal], [{
-            "has_risks": True, "vep_id": 12, "vep_name": "vep-0012", "phase": "design",
-            "proposal_pr": {"number": 100, "review_count": 1, "days_since_update": 15},
-            "stale_impl_prs": [], "days_to_deadline": 5,
-        }], "design", late)
-
-        cases = [
-            ("prefill: no impl PRs late in phase", prefill_no_impl.analysis["attention"]),
-            ("prefill: stale proposal near EF", prefill_stale_proposal.analysis["attention"]),
-            ("fallback: no proposal PR late in design",
-             _generic_fallback_attention(_vep(), "design", late, None)),
-            ("fallback: proposal waiting on the author",
-             _generic_fallback_attention(_vep(enhancement_prs=[author_blocked_pr]), "design", late, None)),
-            ("fallback: impl PRs waiting on the author",
-             _generic_fallback_attention(_vep(implementation_prs=[author_blocked_pr]), "development", late, None)),
-            ("fallback: dormant open proposal PR",
-             _generic_fallback_attention(_vep(enhancement_prs=[stale_open_pr]), "design", late, None)),
-            ("fallback: dormant open impl PRs",
-             _generic_fallback_attention(_vep(implementation_prs=[stale_open_pr]), "development", late, None)),
-            ("fallback: no impl PRs late in development",
-             _generic_fallback_attention(_vep(), "development", late, None)),
-        ]
-        for label, attention in cases:
-            action = attention["suggested_action"]
-            assert action is None or re.match(r"(author|reviewer|approver|owner|release team) to ",
-                                              action), label
-
-    def test_fallback_escalates_long_reviewer_waits(self):
-        late = {"fraction_through_phase": 0.7}
-        waiting_pr = SimpleNamespace(
-            state="open", merged=False, conversation={
-                "waiting_on": "reviewers", "waiting_reason": "awaiting review",
-                "waiting_days": 30, "days_since_last_human_activity": 30,
-            })
-
-        design = _generic_fallback_attention(
-            _vep(enhancement_prs=[waiting_pr]), "design", late, None)
-        assert design["attention_level"] == "needs_attention"
-        assert "30" in design["health_summary"]
-
-        dev = _generic_fallback_attention(
-            _vep(implementation_prs=[waiting_pr]), "development", late, None)
-        assert dev["attention_level"] == "needs_attention"
-
-    def test_fallback_keeps_short_waits_green(self):
-        early = {"fraction_through_phase": 0.2}
-        fresh_pr = SimpleNamespace(
-            state="open", merged=False, conversation={
-                "waiting_on": "reviewers", "waiting_reason": "awaiting review",
-                "waiting_days": 3, "days_since_last_human_activity": 3,
-            })
-
-        attention = _generic_fallback_attention(
-            _vep(enhancement_prs=[fresh_pr]), "design", early, None)
-
-        assert attention["attention_level"] == "ok"
-
-    def test_fallback_author_turn_is_watch_not_red(self):
-        """The rubric's author-turn row is watch: drafts, own holds and DCO are
-        the author's business, not a maintainer emergency."""
-        late = {"fraction_through_phase": 0.7}
-        draft_pr = SimpleNamespace(
-            state="open", merged=False, conversation={
-                "waiting_on": "author", "waiting_reason": "draft",
-                "waiting_days": 40, "days_since_last_human_activity": 40,
-            })
-
-        attention = _generic_fallback_attention(
-            _vep(enhancement_prs=[draft_pr]), "design", late, None)
-
-        assert attention["attention_level"] == "watch"
-
-    def test_fallback_keeps_the_max_reviewer_wait_beside_an_author_turn(self):
-        """A VEP with one author-turn PR and one long reviewer-side wait must
-        not let the author turn swallow the reviewer wait."""
-        late = {"fraction_through_phase": 0.7}
-        draft_pr = SimpleNamespace(
-            state="open", merged=False, conversation={
-                "waiting_on": "author", "waiting_reason": "draft",
-                "waiting_days": 5, "days_since_last_human_activity": 5,
-            })
-        stuck_pr = SimpleNamespace(
-            state="open", merged=False, conversation={
-                "waiting_on": "reviewers", "waiting_reason": "awaiting review",
-                "waiting_days": 90, "days_since_last_human_activity": 90,
-            })
-
-        attention = _generic_fallback_attention(
-            _vep(enhancement_prs=[draft_pr, stuck_pr]), "design", late, None)
-
-        assert attention["attention_level"] == "needs_attention"
-        assert "90" in attention["health_summary"]
-
-    def test_fallback_author_turn_mentions_a_shorter_reviewer_wait(self):
-        late = {"fraction_through_phase": 0.7}
-        draft_pr = SimpleNamespace(
-            state="open", merged=False, conversation={
-                "waiting_on": "author", "waiting_reason": "own hold",
-                "waiting_days": 10, "days_since_last_human_activity": 10,
-            })
-        waiting_pr = SimpleNamespace(
-            state="open", merged=False, conversation={
-                "waiting_on": "approver", "waiting_reason": "lgtm without approve",
-                "waiting_days": 12, "days_since_last_human_activity": 12,
-            })
-
-        attention = _generic_fallback_attention(
-            _vep(enhancement_prs=[draft_pr, waiting_pr]), "design", late, None)
-
-        assert attention["attention_level"] == "watch"
-        assert "12" in attention["health_summary"]
 
 
 class TestSnapshotRecordAndCompare:

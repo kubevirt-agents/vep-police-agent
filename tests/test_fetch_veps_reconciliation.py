@@ -272,3 +272,39 @@ def test_tracker_listed_proposal_pr_added_to_state(monkeypatch):
     result = fetch_veps_module.fetch_veps_node({})
     vep_416 = _by_tracking_id(result["veps"], 416)
     assert {pr.number for pr in vep_416.enhancement_prs} == {527}
+
+
+def test_previous_attention_threaded_onto_rebuilt_veps():
+    """The previous cycle's computed level and LLM move survive the fetch
+    rebuild as code-only memory for the move-hysteresis check."""
+    from types import SimpleNamespace
+
+    def _existing(vep_id, computed, move):
+        return SimpleNamespace(tracking_issue_id=vep_id,
+                               analysis={"attention": {
+                                   "attention_level": "watch",
+                                   "computed_level": computed,
+                                   "level_move": move,
+                               }})
+
+    existing = [
+        _existing(7031, "watch", {"direction": 1, "reason_code": "CONTESTED", "applied": True}),
+        _existing(7032, "ok", None),
+        SimpleNamespace(tracking_issue_id=7033, analysis={}),  # nothing computed yet
+    ]
+    rebuilt = [
+        SimpleNamespace(tracking_issue_id=7031, analysis={}),
+        SimpleNamespace(tracking_issue_id=7032, analysis={}),
+        SimpleNamespace(tracking_issue_id=7033, analysis={}),
+        SimpleNamespace(tracking_issue_id=7034, analysis={}),  # new on the board
+    ]
+
+    fetch_veps_module._carry_previous_attention(existing, rebuilt)
+
+    assert rebuilt[0].analysis["previous_attention"] == {
+        "computed_level": "watch",
+        "level_move": {"direction": 1, "reason_code": "CONTESTED", "applied": True},
+    }
+    assert rebuilt[1].analysis["previous_attention"] == {"computed_level": "ok", "level_move": None}
+    assert rebuilt[2].analysis == {}
+    assert rebuilt[3].analysis == {}
