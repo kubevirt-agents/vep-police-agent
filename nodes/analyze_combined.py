@@ -593,6 +593,11 @@ def analyze_combined_node(state: VEPState) -> Any:
     release_deadlines = indexed_context.get("release_deadlines", {})
     board_veps = indexed_context.get("board_veps", {})
     phase_detail = indexed_context.get("phase_detail", {})
+    # cycle_start is the earliest schedule row, which picks up unrelated
+    # dates that predate the real cycle: the prompt keeps the freeze dates
+    # only. The cycle position reaches the model through phase_detail, and
+    # the code reads the authoritative cycle_start_date separately.
+    prompt_deadlines = {k: v for k, v in release_deadlines.items() if k != "cycle_start"}
 
     # Release boundary for current vs previous-release PR classification
     # (git ancestry for impl PRs; falls back to the previous Code Freeze when
@@ -674,7 +679,7 @@ def analyze_combined_node(state: VEPState) -> Any:
     # Build phase-specific context summary for prompt
     phase_summary = {
         "release_phase": release_phase,
-        "release_deadlines": release_deadlines,
+        "release_deadlines": prompt_deadlines,
         "board_veps_count": len(board_veps),
         "phase_risks_count": len(phase_risks),
     }
@@ -694,7 +699,7 @@ RELEASE CONTEXT:
 - Temporal position: {json.dumps(phase_detail, default=str)}
   (days_into_phase / days_left_in_phase / fraction_through_phase 0.0-1.0 / next_freeze = the upcoming freeze;
    use these to calibrate attention - the SAME state is healthy early in a phase and alarming late in it)
-- Deadlines: {json.dumps(release_deadlines, default=str)}
+- Deadlines: {json.dumps(prompt_deadlines, default=str)}
 - Board VEPs: {len(board_veps)} VEPs on the project board
 - Phase-specific risks detected: {len(phase_risks)}
 
