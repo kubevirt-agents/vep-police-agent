@@ -206,7 +206,7 @@ update_cells(
   range="A1",
   data=[
     ["VEP ID", "Name", "Title", "Owner", "SIG", "Status", "Target Release", "Proposal PRs", "Impl PRs", "Urgency", "Attention", "Attention Reasons", "Status Comment"],
-    [181, "vep-0181", "Example Title", "owner1", "compute", "Tracked", "v1.5", "#123", "#456, #457", "GREEN", "ok", "All implementation PRs are merged.", "All implementation PRs are merged."],
+    [181, "vep-0181", "Example Title", "owner1", "compute", "Tracked", "v1.5", "#123", "#124, #125", "GREEN", "ok", "All implementation PRs are merged.", "All implementation PRs are merged."],
     ...
   ]
 )"""

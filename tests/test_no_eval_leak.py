@@ -26,9 +26,8 @@ _REFERENCE = re.compile(
     re.IGNORECASE,
 )
 
-# master (b2fd194) already references eval numbers in strings the agent can
-# read (example rows in the sheets prompt and the search_issues tool docs) and
-# in strings it cannot (docstring, log, and argparse examples). They are the
+# master (b2fd194) already references eval numbers in strings the agent
+# cannot read (docstring, log, and argparse examples). They are the
 # baseline so the check fails only on NEW references. Shrink it as they are
 # fixed and drop the subtraction once it is empty.
 KNOWN_MASTER_LEAKS = Counter({
@@ -36,9 +35,7 @@ KNOWN_MASTER_LEAKS = Counter({
     ("nodes/fetch_veps.py", "vep-0176"): 1,
     ("nodes/fetch_veps.py", "vep-0491"): 2,
     ("nodes/fetch_veps.py", "VEP 491"): 1,
-    ("nodes/update_sheets.py", "#456"): 1,
     ("services/attribution.py", "VEP 25"): 1,
-    ("services/mcp_factory.py", "VEP 160"): 3,
     ("main.py", "vep-0465"): 1,
 })
 
