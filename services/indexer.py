@@ -1280,59 +1280,6 @@ def index_release_schedule() -> dict[str, Any] | None:
     return None
 
 
-def _filter_by_date(items: list[dict[str, Any]], days: int = 365) -> list[dict[str, Any]]:
-    """Filter items to only include those from the last N days.
-    
-    IMPORTANT: Always includes open items regardless of date, as they may be active VEPs.
-    
-    Args:
-        items: List of items with 'created_at' or 'updated_at' fields, and optionally 'state'
-        days: Number of days to look back (default 365)
-    
-    Returns:
-        Filtered list of items (all open items + closed items from last N days)
-    """
-    cutoff_date = datetime.now(UTC) - timedelta(days=days)
-    filtered = []
-    
-    for item in items:
-        # Always include open items (they may be active VEPs without files yet)
-        state = item.get("state", "").lower()
-        if state == "open":
-            filtered.append(item)
-            continue
-        
-        # For closed items, apply date filter
-        # Try created_at first, then updated_at
-        date_str = item.get("created_at") or item.get("updated_at")
-        if not date_str:
-            # If no date, include it (better to include than exclude)
-            filtered.append(item)
-            continue
-        
-        # Parse date (could be ISO string, timestamp, etc.)
-        try:
-            if isinstance(date_str, str):
-                # Try ISO format
-                item_date = datetime.fromisoformat(date_str)
-            elif isinstance(date_str, (int, float)):
-                # Timestamp
-                item_date = datetime.fromtimestamp(date_str, tz=UTC)
-            else:
-                # Unknown format, include it
-                filtered.append(item)
-                continue
-            
-            # Compare dates (handle timezone-aware dates)
-            if item_date.replace(tzinfo=None) >= cutoff_date:
-                filtered.append(item)
-        except (ValueError, TypeError, AttributeError):
-            # If parsing fails, include it
-            filtered.append(item)
-    
-    return filtered
-
-
 def _is_vep_related(title: str, body: str, labels: list[str]) -> bool:
     """Classify an enhancements-repo issue as VEP-related (be inclusive).
 
@@ -1441,10 +1388,6 @@ def index_enhancements_issues(days_back: int | None = 365, completeness: list[st
                 completeness,
                 f"kubevirt/enhancements issues: indexed {len(issues)} of {total}",
             )
-        if days_back is not None:
-            original_count = len(issues)
-            issues = _filter_by_date(issues, days_back)
-            log(f"Filtered issues: {original_count} -> {len(issues)} (last {days_back} days)", node="indexer")
         vep_related_count = sum(1 for issue in issues if issue.get("is_vep_related", False))
         log(f"Indexed {len(issues)} issues via GraphQL listing ({vep_related_count} VEP-related)", node="indexer")
         return issues
@@ -1721,13 +1664,7 @@ def index_enhancements_issues(days_back: int | None = 365, completeness: list[st
                                     "assignee": assignee,  # Person assigned to the issue (primary owner)
                                     "author": author,  # Person who created/opened the issue (fallback owner)
                                 })
-                        
-                        # Filter by date if requested
-                        if days_back is not None:
-                            original_count = len(issues)
-                            issues = _filter_by_date(issues, days_back)
-                            log(f"Filtered issues: {original_count} -> {len(issues)} (last {days_back} days)", node="indexer")
-                        
+
                         # Count VEP-related issues
                         vep_related_count = sum(1 for issue in issues if issue.get("is_vep_related", False))
                         log(f"Parsed {len(issues)} issues from JSON string ({vep_related_count} VEP-related)", node="indexer")
@@ -1779,13 +1716,7 @@ def index_enhancements_issues(days_back: int | None = 365, completeness: list[st
                             "assignee": assignee,  # Person assigned to the issue (primary owner)
                             "author": author,  # Person who created/opened the issue (fallback owner)
                         })
-                
-                # Filter by date if requested
-                if days_back is not None:
-                    original_count = len(issues)
-                    issues = _filter_by_date(issues, days_back)
-                    log(f"Filtered issues: {original_count} -> {len(issues)} (last {days_back} days)", node="indexer")
-                
+
                 # Count VEP-related issues
                 vep_related_count = sum(1 for issue in issues if issue.get("is_vep_related", False))
                 log(f"Indexed {len(issues)} issues ({vep_related_count} VEP-related)", node="indexer")
@@ -1870,7 +1801,7 @@ def _enh_pr_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = True,
+def index_enhancements_prs(fetch_reviews: bool = True,
                            completeness: list[str] | None = None) -> list[dict[str, Any]]:
     """Index PRs in kubevirt/enhancements repository.
 
@@ -1882,7 +1813,6 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
     MCP listing remains as a fallback when GraphQL is unavailable.
 
     Args:
-        days_back: Only include PRs from last N days (None = all PRs)
         fetch_reviews: If True, ground reviewer sentiment for open + VEP-linked
             proposal PRs — the primary attention target during the design
             phase — via GraphQL (see _enrich_prs_with_conversation_signals).
@@ -1891,7 +1821,7 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
     Returns:
         List of PR summaries with VEP issue references
     """
-    log(f"Indexing PRs from kubevirt/enhancements (days_back={days_back}, fetch_reviews={fetch_reviews})", node="indexer")
+    log(f"Indexing PRs from kubevirt/enhancements (fetch_reviews={fetch_reviews})", node="indexer")
 
     graphql = fetch_repository_pull_requests("kubevirt", "enhancements")
     if graphql.get("totalCount") is not None:
@@ -1902,10 +1832,6 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                 completeness,
                 f"kubevirt/enhancements PRs: indexed {len(prs)} of {total}",
             )
-        if days_back is not None:
-            original_count = len(prs)
-            prs = _filter_by_date(prs, days_back)
-            log(f"Filtered enhancements PRs: {original_count} -> {len(prs)} (last {days_back} days)", node="indexer")
         if fetch_reviews:
             _enrich_prs_with_conversation_signals(prs, owner="kubevirt", repo="enhancements")
         vep_linked = [p for p in prs if p.get("vep_issue_number")]
@@ -2059,12 +1985,6 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                         "is_draft": bool(pr.get("draft")),
                     })
 
-                # Filter by date if requested
-                if days_back is not None:
-                    original_count = len(prs)
-                    prs = _filter_by_date(prs, days_back)
-                    log(f"Filtered enhancements PRs: {original_count} -> {len(prs)} (last {days_back} days)", node="indexer")
-
                 # Ground reviewer sentiment for candidate proposal PRs (open + VEP-linked) —
                 # the primary attention target during the design phase. See
                 # _enrich_prs_with_conversation_signals for details.
@@ -2172,12 +2092,11 @@ def _search_kubevirt_prs_referencing_veps(completeness: list[str] | None = None)
     return all_prs
 
 
-def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
+def index_kubevirt_prs(fetch_reviews: bool = True,
                        completeness: list[str] | None = None) -> list[dict[str, Any]]:
     """Index PRs in kubevirt/kubevirt repository.
 
     Args:
-        days_back: Only include PRs from last N days (None = all PRs)
         fetch_reviews: If True, ground reviewer sentiment for open + VEP-linked
             candidate PRs by fetching real review/comment/dismissal data via
             GraphQL and deriving structured signals (default: True)
@@ -2188,7 +2107,7 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
         conversation) for context. `conversation` is only populated for
         candidate PRs (open + vep_issue_number set) when fetch_reviews=True.
     """
-    log(f"Indexing PRs from kubevirt/kubevirt (days_back={days_back}, fetch_reviews={fetch_reviews})", node="indexer")
+    log(f"Indexing PRs from kubevirt/kubevirt (fetch_reviews={fetch_reviews})", node="indexer")
 
     try:
         tools = get_mcp_tools_by_name("github")
@@ -2325,12 +2244,6 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
                             "is_draft": bool(pr.get("draft")),  # REST listing field
                         }
                         prs.append(pr_data)
-
-                # Filter by date if requested
-                if days_back is not None:
-                    original_count = len(prs)
-                    prs = _filter_by_date(prs, days_back)
-                    log(f"Filtered PRs: {original_count} -> {len(prs)} (last {days_back} days)", node="indexer")
 
                 # Ground reviewer sentiment for candidate PRs only (open + VEP-linked)
                 # to bound API cost — NOT the full ~1200-PR index. See
@@ -3636,8 +3549,8 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     re-indexing on every run.
     
     Args:
-        days_back: Only include issues/PRs from last N days (None = all items)
-                   Default 365 days to avoid overwhelming context
+        days_back: Only include issues from last N days (None = all issues).
+                   PR listings are never date-filtered. Default 365 days.
         cache_max_age_minutes: Maximum age of cache in minutes before regenerating (default: 60)
     
     Returns:
@@ -3670,30 +3583,12 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     release_info = index_release_schedule()
     release_version = release_info.get("current_release") if release_info else None
 
-    # Compute PR lookback: ~30 days before enhancement freeze (start of dev cycle)
-    # This covers the full development window without fetching years of old PRs
-    pr_days_back = 365  # Default: 1 year
-    if release_info:
-        deadlines = release_info.get("release_deadlines", {})
-        ef_str = deadlines.get("enhancement_freeze")
-        if ef_str:
-            try:
-                ef_date = datetime.fromisoformat(ef_str)
-                if ef_date.tzinfo is None:
-                    ef_date = ef_date.replace(tzinfo=UTC)
-                days_since_ef = (datetime.now(UTC) - ef_date).days
-                # 30 days before EF + time since EF
-                pr_days_back = max(days_since_ef + 30, 90)  # At least 90 days
-                log(f"PR lookback: {pr_days_back} days (EF was {days_since_ef} days ago)", node="indexer")
-            except (ValueError, AttributeError):
-                pass
-
     # Collected by the fetchers below: a short listing (fewer items than the
     # API's own total) must surface as an INDEX_INCOMPLETE warning and one
     # general alert, not silently shrink the index the analysis trusts.
     index_completeness: list[str] = []
 
-    prs_index = index_kubevirt_prs(days_back=pr_days_back, completeness=index_completeness)
+    prs_index = index_kubevirt_prs(completeness=index_completeness)
 
     # Also search for kubevirt PRs referencing VEP issues via GitHub search API
     # list_pull_requests may not return full PR bodies, so search is more reliable
@@ -3728,7 +3623,7 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
 
     # Get ALL enhancements PRs (proposal PRs can be very old - VEPs exist for years)
     # Don't filter by date for proposal PRs
-    enhancements_prs = index_enhancements_prs(days_back=None, completeness=index_completeness)
+    enhancements_prs = index_enhancements_prs(completeness=index_completeness)
 
     # Fetch project board items and VEP-to-PR mappings (needed for compute_veps_missing_prs)
     project_board_items = index_project_board_items(version=release_version)

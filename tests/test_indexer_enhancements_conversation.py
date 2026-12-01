@@ -73,7 +73,7 @@ class TestIndexEnhancementsPrsConversationEnrichment:
             lambda owner, repo, number: conversation_payload,
         )
 
-        result = indexer.index_enhancements_prs(days_back=None, fetch_reviews=True)
+        result = indexer.index_enhancements_prs(fetch_reviews=True)
 
         assert len(result) == 1
         assert result[0]["vep_issue_number"] == 62
@@ -93,7 +93,7 @@ class TestIndexEnhancementsPrsConversationEnrichment:
 
         monkeypatch.setattr(indexer, "fetch_pr_conversation", _fail_if_called)
 
-        result = indexer.index_enhancements_prs(days_back=None, fetch_reviews=False)
+        result = indexer.index_enhancements_prs(fetch_reviews=False)
 
         assert len(result) == 1
         assert "conversation" not in result[0]
