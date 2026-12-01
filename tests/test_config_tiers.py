@@ -18,7 +18,7 @@ def test_heavy_nodes_get_heavy_tier():
 
 def test_everything_else_gets_fast_tier():
     for node in (
-        "fetch_veps", "check_activity", "check_compliance", "check_deadlines",
+        "fetch_veps", "check_activity", "check_compliance",
         "check_exceptions", "merge_vep_updates", "some_unknown_node", None,
     ):
         assert config.get_tier_for_node(node) == "fast"

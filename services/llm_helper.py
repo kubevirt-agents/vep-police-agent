@@ -558,7 +558,7 @@ def invoke_llm_fetch(
 ) -> T:
     """Invoke lightweight LLM to fetch context data with GitHub MCP tools.
 
-    Used by fetch nodes (check_deadlines, check_activity, check_compliance, check_exceptions)
+    Used by fetch nodes (check_activity, check_compliance, check_exceptions)
     to gather raw data without analysis. The LLM uses GitHub MCP tools to fetch data and
     returns it in a structured format for later analysis by analyze_combined.
 

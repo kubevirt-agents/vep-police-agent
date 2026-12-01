@@ -54,12 +54,12 @@ NODE_MODELS: dict[str, str] = {
     "fetch_veps": FAST_MODEL,
     "check_activity": FAST_MODEL,
     "check_compliance": FAST_MODEL,
-    "check_deadlines": FAST_MODEL,
     "check_exceptions": FAST_MODEL,
     "merge_vep_updates": FAST_MODEL,  # Simple context merge, no deep reasoning
 
     # Utility/orchestration nodes omitted - they don't invoke LLMs.
-    # (send_email, send_slack, send_notifications, save_state_cache, scheduler, run_monitoring)
+    # (check_deadlines computes from the indexed schedule, send_email,
+    # send_slack, send_notifications, save_state_cache, scheduler, run_monitoring)
     # If added here they'd just fall back to DEFAULT_MODEL via get_model_for_node(), which is unused.
 }
 

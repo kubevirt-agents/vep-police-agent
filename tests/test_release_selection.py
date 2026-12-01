@@ -10,14 +10,14 @@ date past 2027-03-31 is synthetic.
 
 The board write must resolve the same version the indexed context read
 (board item ids come from that board), even when a stale state value names
-the previous release. The deadline fetch node must not rename the release
-from its own LLM answer either.
+the previous release. The deadline node computes its context from the
+indexed schedule, never a fetch-tier answer.
 """
 
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -27,7 +27,7 @@ import nodes.check_deadlines as check_deadlines_module
 import nodes.fetch_veps as fetch_veps_module
 import nodes.update_project_board as update_project_board_module
 from services import indexer
-from state import VEPActivity, VEPCompliance, VEPInfo, VEPMilestone
+from state import PRInfo, VEPActivity, VEPCompliance, VEPInfo, VEPMilestone
 
 # Real freeze/GA dates (kubevirt/sig-release releases/<v>/schedule.md).
 # v1.6-v1.8 only pad the directory listing for the walk-cap test; their
@@ -226,8 +226,8 @@ def test_board_update_targets_the_indexed_release(monkeypatch):
     assert resolved == ["v1.12"]
 
 
-def test_deadline_fetch_cannot_rename_the_release(monkeypatch):
-    vep = VEPInfo(
+def _deadline_vep(enhancement_prs=None):
+    return VEPInfo(
         tracking_issue_id=525,
         name="vep-0525",
         title="VEP 525: something",
@@ -243,21 +243,81 @@ def test_deadline_fetch_cannot_rename_the_release(monkeypatch):
         compliance=VEPCompliance(tracker_closed=False, prs_linked=True, labels_valid=True),
         activity=VEPActivity(last_activity=datetime.now(UTC), days_since_update=1),
         tracking_issue=None,
+        enhancement_prs=enhancement_prs or [],
+        target_release="v1.11",
     )
-    # A fetch-tier answer that applies newest-dir-wins and names the next
-    # release must not rename the current release for analysis: the indexed
-    # selection is the single source.
+
+
+def _deadline_index(ef_offset, cf_offset, ga_offset):
+    today = datetime.now(UTC).date()
+    return {
+        "current_release": "v1.11",
+        "release_deadlines": {
+            "enhancement_freeze": (today + timedelta(days=ef_offset)).isoformat(),
+            "code_freeze": (today + timedelta(days=cf_offset)).isoformat(),
+            "ga": (today + timedelta(days=ga_offset)).isoformat(),
+        },
+    }
+
+
+def test_deadline_context_computed_from_the_indexed_schedule(monkeypatch):
+    """The deadline context is date math on the indexed schedule: days until
+    each freeze and whether it has passed, plus the VEP's own merged proposal
+    and target release. The schedule is built from the same indexed parse
+    when the state has none."""
+    indexed = _deadline_index(ef_offset=10, cf_offset=60, ga_offset=90)
     monkeypatch.setattr(
-        check_deadlines_module,
-        "invoke_llm_fetch",
-        lambda *args, **kwargs: SimpleNamespace(
-            context_updates=[], release_schedule=None, current_release="v1.12"
-        ),
+        check_deadlines_module, "create_indexed_context", lambda **kwargs: indexed)
+
+    result = check_deadlines_module.check_deadlines_node(
+        {"veps": [_deadline_vep()], "current_release": "v1.11", "last_check_times": {},
+         "vep_updates_by_check": {}})
+
+    update = result["vep_updates_by_check"]["check_deadlines"]["updates"][525]
+    assert update["days_until_ef"] == 10
+    assert update["ef_passed"] is False
+    assert update["days_until_cf"] == 60
+    assert update["cf_passed"] is False
+    assert update["vep_merged"] is False
+    assert update["target_release"] == "v1.11"
+    assert result["release_schedule"].version == "v1.11"
+    assert result["release_schedule"].enhancement_freeze.date() == date.fromisoformat(
+        indexed["release_deadlines"]["enhancement_freeze"])
+
+
+def test_deadline_context_marks_passed_freezes_and_merged_proposals(monkeypatch):
+    """A freeze behind us counts negative days and reads as passed, and a
+    merged proposal PR reads as the VEP being merged."""
+    indexed = _deadline_index(ef_offset=-5, cf_offset=40, ga_offset=70)
+    monkeypatch.setattr(
+        check_deadlines_module, "create_indexed_context", lambda **kwargs: indexed)
+    merged_pr = PRInfo(
+        number=517, title="VEP 525: something", state="merged",
+        url="https://github.com/kubevirt/enhancements/pull/517",
+        created_at=datetime.now(UTC), updated_at=datetime.now(UTC), author="owner1",
     )
 
     result = check_deadlines_module.check_deadlines_node(
-        {"veps": [vep], "current_release": "v1.11", "last_check_times": {},
-         "vep_updates_by_check": {}}
-    )
+        {"veps": [_deadline_vep([merged_pr])], "current_release": "v1.11",
+         "last_check_times": {}, "vep_updates_by_check": {}})
 
-    assert result["current_release"] == "v1.11"
+    update = result["vep_updates_by_check"]["check_deadlines"]["updates"][525]
+    assert update["days_until_ef"] == -5
+    assert update["ef_passed"] is True
+    assert update["cf_passed"] is False
+    assert update["vep_merged"] is True
+
+
+def test_state_schedule_is_kept_over_the_indexed_one(monkeypatch):
+    """A state schedule (a warm start) is not replaced by the indexed parse."""
+    indexed = _deadline_index(ef_offset=10, cf_offset=60, ga_offset=90)
+    monkeypatch.setattr(
+        check_deadlines_module, "create_indexed_context", lambda **kwargs: indexed)
+    state_schedule = SimpleNamespace(version="v1.10")
+
+    result = check_deadlines_module.check_deadlines_node(
+        {"veps": [_deadline_vep()], "current_release": "v1.11",
+         "release_schedule": state_schedule, "last_check_times": {},
+         "vep_updates_by_check": {}})
+
+    assert result["release_schedule"] is state_schedule
