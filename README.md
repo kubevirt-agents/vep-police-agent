@@ -278,7 +278,7 @@ Override models via environment variables:
 - `HEAVY_MODEL` (default: `gemini-4-neon`)
 - `DEFAULT_MODEL` (default: same as `FAST_MODEL`)
 - `FAST_THINKING_LEVEL` (default: `low`) - thinking level for fast-tier nodes; empty string for model default
-- `HEAVY_THINKING_LEVEL` (default: `medium`) - thinking level for heavy-tier nodes; empty string for model default
+- `HEAVY_THINKING_LEVEL` (default: `high`) - thinking level for heavy-tier nodes; empty string for model default
 
 The tier is resolved by node name (heavy: `analyze_combined`, `update_sheets`, `alert_summary`; everything else fast), not by model name, so single-model setups work.
 
