@@ -28,6 +28,7 @@ Attribution rules (WS1 redesign, v2):
 """
 
 import re
+from typing import Any
 
 # Literal placeholder left in unfilled PR templates - never a real reference.
 PLACEHOLDER_REF = "<vep_tracking_issue_number>"
@@ -448,3 +449,96 @@ def resolve_proposal_pr_ownership(
         issue_bodies_by_id, pr_self_refs, parse_enumerated_proposal_prs,
         known_issues=known_issues, pr_candidates=pr_candidates,
     )
+
+
+# Board statuses that remove a tracker from this release's scope: a PR such
+# a tracker enumerates is not attributed to it.
+_OUT_OF_SCOPE_STATUSES = ("Removed from Milestone", "Complete")
+
+
+def known_tracker_numbers(
+    board_veps: dict[int | str, dict[str, Any]],
+    issues_by_number: dict[int, dict[str, Any]],
+) -> set[int]:
+    """The tracker numbers that exist: issue index numbers plus board keys.
+
+    Board keys may be int (in memory) or str (after a JSON cache
+    round-trip), so keys that are not numeric are skipped.
+    """
+    numbers = set(issues_by_number)
+    for key in board_veps:
+        try:
+            numbers.add(int(key))
+        except (TypeError, ValueError):
+            continue
+    return numbers
+
+
+def resolve_index_ownership(
+    board_veps: dict[int | str, dict[str, Any]],
+    issues_index: list[dict[str, Any]],
+    impl_prs: list[dict[str, Any]],
+    proposal_prs: list[dict[str, Any]],
+) -> tuple[dict[int, tuple[int | None, bool]], dict[int, tuple[int | None, bool]]]:
+    """Resolve impl and proposal PR ownership over an assembled index.
+
+    The single assembly behind both the state build (nodes.fetch_veps) and
+    the indexer's late conversation-enrichment pass, so the two cannot drift
+    on what feeds the resolvers:
+
+    - In-scope tracker bodies: the board item's body with the issue index as
+      fallback (body, then body_preview), trackers whose board Status is
+      Removed from Milestone / Complete skipped.
+    - The tracker issues that exist: the issue index numbers plus the board
+      keys. Board keys may be int (in memory) or str (after a JSON cache
+      round-trip).
+    - Each PR's self-reference and reference candidates (deduplicated by
+      number, last entry winning, matching how the by-number lookups are
+      built).
+
+    Returns ``(impl_ownership, proposal_ownership)`` - see
+    ``resolve_impl_pr_ownership`` for the resolution rules.
+    """
+    issues_by_number = {i.get("number"): i for i in issues_index if i.get("number")}
+    issue_bodies_by_id: dict[int, str] = {}
+    for issue_number_key in board_veps:
+        try:
+            tracker_id = int(issue_number_key)
+        except (TypeError, ValueError):
+            continue
+        board_vep = board_veps.get(tracker_id) or board_veps.get(str(tracker_id))
+        if (board_vep or {}).get("fields", {}).get("Status") in _OUT_OF_SCOPE_STATUSES:
+            continue
+        issue = issues_by_number.get(tracker_id)
+        issue_bodies_by_id[tracker_id] = (
+            (board_vep or {}).get("body")
+            or (issue or {}).get("body")
+            or (issue or {}).get("body_preview")
+            or ""
+        )
+    known_issue_numbers = known_tracker_numbers(board_veps, issues_by_number)
+
+    def _refs_and_candidates(prs: list[dict[str, Any]]) -> tuple[dict[int, int | None], dict[int, list[int]]]:
+        by_number: dict[int, dict[str, Any]] = {}
+        for pr in prs:
+            if isinstance(pr, dict) and pr.get("number"):
+                by_number[pr["number"]] = pr
+        self_refs: dict[int, int | None] = {}
+        candidates: dict[int, list[int]] = {}
+        for pr_num, pr in by_number.items():
+            self_refs[pr_num] = pr.get("vep_issue_number")
+            if pr.get("vep_issue_candidates"):
+                candidates[pr_num] = pr["vep_issue_candidates"]
+        return self_refs, candidates
+
+    impl_self_refs, impl_candidates = _refs_and_candidates(impl_prs)
+    ownership = resolve_impl_pr_ownership(
+        issue_bodies_by_id, impl_self_refs,
+        known_issues=known_issue_numbers, pr_candidates=impl_candidates,
+    )
+    proposal_self_refs, proposal_candidates = _refs_and_candidates(proposal_prs)
+    proposal_ownership = resolve_proposal_pr_ownership(
+        issue_bodies_by_id, proposal_self_refs,
+        known_issues=known_issue_numbers, pr_candidates=proposal_candidates,
+    )
+    return ownership, proposal_ownership

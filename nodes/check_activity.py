@@ -22,7 +22,10 @@ def _aggregate_vep_activity(vep, now: datetime) -> dict[str, Any]:
     Combines the tracking issue's updated_at with the conversation data
     already attached to enhancement/implementation PRs (PRInfo.conversation)
     to produce the same shape check_activity historically produced via an
-    LLM fetch, but grounded in real review states/comments.
+    LLM fetch, but grounded in real review states/comments. Recent comments
+    carry (truncated) bodies so the analysis can see what was actually
+    discussed - slash-command-only comments never made it here (the indexer
+    filters them out as automation input, not discussion).
     """
     all_prs: list[PRInfo] = list(vep.enhancement_prs) + list(vep.implementation_prs)
 
@@ -50,19 +53,22 @@ def _aggregate_vep_activity(vep, now: datetime) -> dict[str, Any]:
         candidate_dates.append(last_pr_update)
 
     for pr in all_prs:
-        last_comment_author = pr.conversation.get("last_comment_author")
-        last_comment_date = pr.conversation.get("last_comment_date")
-        if last_comment_author and last_comment_date:
-            recent_comments.append({
-                "author": last_comment_author,
-                "date": last_comment_date,
+        for comment in (pr.conversation.get("recent_comments") or []):
+            entry = {
+                "author": comment.get("author"),
+                "date": comment.get("created_at"),
                 "pr_number": pr.number,
-            })
+            }
+            if comment.get("body"):
+                entry["body"] = comment["body"]
+            recent_comments.append(entry)
             try:
-                candidate_dates.append(datetime.fromisoformat(last_comment_date))
+                candidate_dates.append(datetime.fromisoformat(comment["created_at"]))
             except (ValueError, TypeError):
                 pass
 
+    recent_comments.sort(key=lambda c: c.get("date") or "")
+    recent_comments = recent_comments[-8:]
     last_comment_date_overall = max(candidate_dates).isoformat() if candidate_dates else None
     days_since_update = (now - max(candidate_dates)).days if candidate_dates else None
 

@@ -79,7 +79,6 @@ def _fetch(monkeypatch, board_veps, issues=(), prs=(), enhancements_prs=()):
         "vep_files_index": [],
         "enhancements_prs": list(enhancements_prs),
         "prs_index": list(prs),
-        "vep_to_pr_mappings": {},
     }
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
                         lambda cache_max_age_minutes=60: context)
@@ -195,9 +194,10 @@ def test_closed_tracker_is_not_reported_as_merged_proposal(monkeypatch):
     board = {17: _board_item("VEP 17: Foo", {"Status": "Tracked"}, state="CLOSED")}
     vep = _fetch(monkeypatch, board, issues=[_issue(17, "VEP 17: Foo", state="closed")])[17]
 
-    attention = analyze_module._generic_fallback_attention(vep, "design", {}, None)
+    attention = analyze_module.compute_urgency(vep, "design", {})
 
-    assert [r["text"] for r in attention["attention_reasons"]] == ["No proposal PR found."]
+    assert attention["attention_level"] == "ok"
+    assert [r["text"] for r in attention["attention_reasons"]] == ["Out of scope for this release."]
 
 
 def test_state_cache_written_before_tracker_rename_still_loads():

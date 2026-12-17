@@ -1,11 +1,12 @@
 """Unit tests for the WS4 attention contract - replaces merge-probability.
 
-Covers: urgency/color mapping, status comment rendering, the deterministic
-prefill/shortcut layers in analyze_combined, snapshot recording + level-
-transition anomaly detection, and VEPAttention validation.
+Covers: urgency/color mapping, status comment rendering, the landed-work
+shortcut layer in analyze_combined, snapshot recording + level-transition
+anomaly detection, and VEPAttention validation. The computed level itself
+and the LLM one-level adjustment protocol have their own files
+(test_urgency.py, test_analyze_combined_attention.py).
 """
 
-import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -13,24 +14,20 @@ import pytest
 from pydantic import ValidationError
 
 from nodes.alert_formatting import get_urgency_level, status_comment
-from nodes.analyze_combined import (
-    _apply_all_merged_shortcut,
-    _generic_fallback_attention,
-    _prefill_phase_risk_attention,
-)
+from nodes.analyze_combined import _apply_all_merged_shortcut
 from nodes.snapshot import _build_vep_record, _diff_snapshots
 from services.response_models import AttentionLevel, VEPAttention
 
 
-def _attention(level, reasons=None, health_summary="summary", is_stale=False, phase="development",
-               suggested_action=None):
+def _attention(level, reasons=None, health_summary="summary", days_since_human_activity=1,
+               phase="development", suggested_action=None):
     return {
         "attention_level": level,
         "attention_reasons": reasons or [],
         "health_summary": health_summary,
         "compliance_flags": [],
         "suggested_action": suggested_action,
-        "staleness": {"days_since_human_activity": 10 if is_stale else 1, "is_stale": is_stale, "stale_reason": None},
+        "staleness": {"days_since_human_activity": days_since_human_activity},
         "phase": phase,
     }
 
@@ -78,21 +75,13 @@ class TestGetUrgencyLevel:
 
 
 class TestStatusComment:
-    def test_renders_health_summary_and_top_reason(self):
-        vep = _vep(analysis={"attention": _attention(
-            "needs_attention",
-            reasons=[{"kind": "activity", "text": "Stale for 15 days."}],
-            health_summary="Proposal PR stalled.",
-        )})
-        comment = status_comment(vep)
-        assert "Proposal PR stalled." in comment
-        assert "Stale for 15 days." in comment
-
     def test_stale_vep_has_no_stale_marker(self):
-        vep = _vep(analysis={"attention": _attention("needs_attention", is_stale=True)})
+        vep = _vep(analysis={"attention": _attention("needs_attention", days_since_human_activity=10)})
         assert "[STALE]" not in status_comment(vep)
 
-    def test_appends_next_step_from_suggested_action(self):
+    def test_renders_the_fact_then_the_next_step(self):
+        # The reasons stay in the attention object: the comment is the one
+        # fact plus the next step, never the summary repeated as a reason.
         vep = _vep(analysis={"attention": _attention(
             "watch",
             reasons=[{"kind": "review", "text": "No review for 20 days."}],
@@ -100,8 +89,17 @@ class TestStatusComment:
             suggested_action="reviewer to review the proposal PR.",
         )})
         assert status_comment(vep) == (
-            "Proposal PR waiting on review. - No review for 20 days. "
-            "Next: reviewer to review the proposal PR."
+            "Proposal PR waiting on review. Next: reviewer to review the proposal PR."
+        )
+
+    def test_code_written_comment_is_marked_auto(self):
+        attention = _attention("watch", health_summary="No proposal for the targeted stage yet.",
+                               suggested_action="owner to open a proposal for the targeted stage")
+        attention["comment_source"] = "auto"
+        vep = _vep(analysis={"attention": attention})
+        assert status_comment(vep) == (
+            "(auto) No proposal for the targeted stage yet. "
+            "Next: owner to open a proposal for the targeted stage."
         )
 
     def test_no_next_step_without_suggested_action(self):
@@ -151,123 +149,12 @@ class TestAllMergedShortcut:
         assert vep.analysis["attention"]["attention_level"] == "watch"
 
 
-class TestPrefillPhaseRiskAttention:
-    def test_stale_proposal_near_ef_is_needs_attention_with_temporal_reason(self):
-        vep = _vep(tracking_issue_id=42, name="vep-0042", analysis=None)
-        phase_risks = [{
-            "has_risks": True,
-            "vep_id": 42,
-            "vep_name": "vep-0042",
-            "phase": "design",
-            "proposal_pr": {"number": 100, "review_count": 1, "days_since_update": 15},
-            "stale_impl_prs": [],
-            "days_to_deadline": 5,
-        }]
-
-        prefilled = _prefill_phase_risk_attention([vep], phase_risks, "design", {"fraction_through_phase": 0.9})
-
-        assert prefilled == {"vep-0042"}
-        attention = vep.analysis["attention"]
-        assert attention["attention_level"] == "needs_attention"
-        assert vep.analysis["_deterministic_attention"] is True
-        assert any(r["kind"] == "temporal" and "EF deadline" in r["text"] for r in attention["attention_reasons"])
-
-    def test_low_risk_proposal_merged_is_skipped(self):
-        vep = _vep(tracking_issue_id=7, name="vep-0007", analysis=None)
-        phase_risks = [{
-            "has_risks": True,
-            "vep_id": 7,
-            "vep_name": "vep-0007",
-            "phase": "development",
-            "proposal_merged": True,
-            "risk_level": "low",
-            "days_to_deadline": 60,
-        }]
-
-        prefilled = _prefill_phase_risk_attention([vep], phase_risks, "development", {"fraction_through_phase": 0.1})
-
-        assert prefilled == set()
-        assert vep.analysis is None
-
-    def test_proposal_merged_late_in_phase_is_needs_attention(self):
-        vep = _vep(tracking_issue_id=8, name="vep-0008", analysis=None)
-        phase_risks = [{
-            "has_risks": True,
-            "vep_id": 8,
-            "vep_name": "vep-0008",
-            "phase": "development",
-            "proposal_merged": True,
-            "risk_level": "medium",
-            "days_to_deadline": 3,
-        }]
-
-        _prefill_phase_risk_attention([vep], phase_risks, "development", {"fraction_through_phase": 0.9})
-
-        assert vep.analysis["attention"]["attention_level"] == "needs_attention"
-
-    def test_proposal_merged_early_in_phase_is_watch(self):
-        vep = _vep(tracking_issue_id=9, name="vep-0009", analysis=None)
-        phase_risks = [{
-            "has_risks": True,
-            "vep_id": 9,
-            "vep_name": "vep-0009",
-            "phase": "development",
-            "proposal_merged": True,
-            "risk_level": "medium",
-            "days_to_deadline": 40,
-        }]
-
-        _prefill_phase_risk_attention([vep], phase_risks, "development", {"fraction_through_phase": 0.2})
-
-        assert vep.analysis["attention"]["attention_level"] == "watch"
-
-
-class TestDeterministicNextStepForm:
-    """Every deterministic suggested_action is rendered verbatim as the board
-    comment's Next line, so each one must read "<role> to <action>"."""
-
-    def test_prefill_and_fallback_actions_are_role_form(self):
-        late = {"fraction_through_phase": 0.7}
-        stale_open_pr = SimpleNamespace(
-            state="open", merged=False, conversation={"days_since_last_human_activity": 15})
-
-        prefill_no_impl = _vep(tracking_issue_id=11, name="vep-0011", analysis=None)
-        _prefill_phase_risk_attention([prefill_no_impl], [{
-            "has_risks": True, "vep_id": 11, "vep_name": "vep-0011", "phase": "development",
-            "proposal_merged": True, "proposal_pr": None, "stale_impl_prs": [],
-            "days_to_deadline": 10,
-        }], "development", late)
-
-        prefill_stale_proposal = _vep(tracking_issue_id=12, name="vep-0012", analysis=None)
-        _prefill_phase_risk_attention([prefill_stale_proposal], [{
-            "has_risks": True, "vep_id": 12, "vep_name": "vep-0012", "phase": "design",
-            "proposal_pr": {"number": 100, "review_count": 1, "days_since_update": 15},
-            "stale_impl_prs": [], "days_to_deadline": 5,
-        }], "design", late)
-
-        cases = [
-            ("prefill: no impl PRs late in phase", prefill_no_impl.analysis["attention"]),
-            ("prefill: stale proposal near EF", prefill_stale_proposal.analysis["attention"]),
-            ("fallback: no proposal PR late in design",
-             _generic_fallback_attention(_vep(), "design", late, None)),
-            ("fallback: stale open proposal PR",
-             _generic_fallback_attention(_vep(enhancement_prs=[stale_open_pr]), "design", late, None)),
-            ("fallback: stale open impl PRs",
-             _generic_fallback_attention(_vep(implementation_prs=[stale_open_pr]), "development", late, None)),
-            ("fallback: no impl PRs late in development",
-             _generic_fallback_attention(_vep(), "development", late, None)),
-        ]
-        for label, attention in cases:
-            assert re.match(r"(author|reviewer|approver|owner|release team) to ",
-                            attention["suggested_action"]), label
-
-
 class TestSnapshotRecordAndCompare:
-    def test_record_has_attention_level_and_staleness(self):
-        vep = _vep(analysis={"attention": _attention("watch", is_stale=True)})
+    def test_record_has_attention_level_and_activity(self):
+        vep = _vep(analysis={"attention": _attention("watch", days_since_human_activity=12)})
         record = _build_vep_record(vep, {}, {}, None, None, datetime.now(UTC))
         assert record["attention_level"] == "watch"
-        assert record["is_stale"] is True
+        assert "is_stale" not in record
 
     def test_compare_detects_ok_to_needs_attention_regression(self):
         previous = {"veps": [{"vep_number": 7, "attention_level": "ok", "compliance": {}}]}
@@ -295,7 +182,7 @@ class TestVEPAttentionValidation:
             "health_summary": "Stalled proposal.",
             "compliance_flags": [],
             "suggested_action": "Ping reviewers.",
-            "staleness": {"days_since_human_activity": 10, "is_stale": True, "stale_reason": "No activity for 10 days"},
+            "staleness": {"days_since_human_activity": 10},
             "phase": "design",
         }
 
@@ -305,6 +192,20 @@ class TestVEPAttentionValidation:
         dumped = model.model_dump(mode="json")
         assert dumped["attention_level"] == "needs_attention"
         assert dumped["attention_reasons"][0]["kind"] == "temporal"
+        assert dumped["staleness"] == {"days_since_human_activity": 10}
+
+    def test_old_cache_keys_are_ignored(self):
+        """State caches written before the is_stale deletion still validate."""
+        data = {
+            "attention_level": "ok",
+            "health_summary": "Fine.",
+            "staleness": {"days_since_human_activity": 2, "is_stale": False, "stale_reason": None},
+            "phase": "design",
+        }
+
+        model = VEPAttention.model_validate(data)
+
+        assert model.staleness.days_since_human_activity == 2
 
     def test_rejects_bad_level(self):
         data = {
@@ -324,4 +225,4 @@ class TestVEPAttentionValidation:
         assert model.attention_reasons == []
         assert model.compliance_flags == []
         assert model.suggested_action is None
-        assert model.staleness.is_stale is False
+        assert model.staleness.days_since_human_activity is None

@@ -7,7 +7,7 @@ This node detects different risks depending on the current release phase:
 Uses indexed_context (release_phase, release_deadlines, board_veps) for efficient detection.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from services.indexer import create_indexed_context
@@ -18,13 +18,11 @@ from state import VEPState
 DESIGN_PHASE_THRESHOLDS = {
     "stale_days": 7,  # Days without updates to consider stale
     "min_reviews": 2,  # Minimum reviews for proposal PR
-    "deadline_extension_days": 14,  # Grace period after EF
 }
 
 DEVELOPMENT_PHASE_THRESHOLDS = {
     "stale_days": 5,  # Days without updates to consider stale
     "min_reviews": 1,  # Minimum reviews for impl PR
-    "deadline_extension_days": 7,  # Grace period after CF
 }
 
 
@@ -98,7 +96,7 @@ def _check_design_phase_risks(
     Returns:
         Dict mapping VEP issue number -> risk data
     """
-    # Get enhancement freeze deadline (with extension)
+    # Get enhancement freeze deadline
     ef_deadline_str = release_deadlines.get("enhancement_freeze")
     if not ef_deadline_str:
         log("No EF deadline found, skipping design phase checks", node="check_phase_risks", level="WARNING")
@@ -110,11 +108,10 @@ def _check_design_phase_risks(
     # Ensure timezone-aware
     if ef_deadline.tzinfo is None:
         ef_deadline = ef_deadline.replace(tzinfo=UTC)
-    ef_with_extension = ef_deadline + timedelta(days=DESIGN_PHASE_THRESHOLDS["deadline_extension_days"])
     now = datetime.now(UTC)
-    days_to_ef = (ef_with_extension - now).days
+    days_to_ef = (ef_deadline - now).days
 
-    log(f"EF deadline (with extension): {ef_with_extension.date()}, days remaining: {days_to_ef}", node="check_phase_risks")
+    log(f"EF deadline: {ef_deadline.date()}, days remaining: {days_to_ef}", node="check_phase_risks")
 
     # Get enhancements PRs from indexed context
     enhancements_prs = indexed_context.get("enhancements_prs", [])
@@ -174,8 +171,8 @@ def _check_design_phase_risks(
         review_count = pr.get("review_count") or 0
         low_reviews = review_count < DESIGN_PHASE_THRESHOLDS["min_reviews"]
 
-        # Check proximity to deadline
-        near_deadline = days_to_ef <= DESIGN_PHASE_THRESHOLDS["deadline_extension_days"]
+        # Check proximity to deadline: the freeze has arrived
+        near_deadline = days_to_ef <= 0
 
         # WS3 grounded signal: an outstanding, unaddressed change request is a
         # strong risk signal on its own, independent of staleness thresholds.
@@ -253,7 +250,7 @@ def _check_development_phase_risks(
     Returns:
         Dict mapping VEP issue number -> risk data
     """
-    # Get code freeze deadline (with extension)
+    # Get code freeze deadline
     cf_deadline_str = release_deadlines.get("code_freeze")
     if not cf_deadline_str:
         log("No CF deadline found, skipping development phase checks", node="check_phase_risks", level="WARNING")
@@ -265,15 +262,13 @@ def _check_development_phase_risks(
     # Ensure timezone-aware
     if cf_deadline.tzinfo is None:
         cf_deadline = cf_deadline.replace(tzinfo=UTC)
-    cf_with_extension = cf_deadline + timedelta(days=DEVELOPMENT_PHASE_THRESHOLDS["deadline_extension_days"])
     now = datetime.now(UTC)
-    days_to_cf = (cf_with_extension - now).days
+    days_to_cf = (cf_deadline - now).days
 
-    log(f"CF deadline (with extension): {cf_with_extension.date()}, days remaining: {days_to_cf}", node="check_phase_risks")
+    log(f"CF deadline: {cf_deadline.date()}, days remaining: {days_to_cf}", node="check_phase_risks")
 
-    # Get kubevirt PRs and VEP-to-PR mappings
+    # Get kubevirt PRs
     prs_index = indexed_context.get("prs_index", [])
-    vep_to_pr_mappings = indexed_context.get("vep_to_pr_mappings", {})
     enhancements_prs = indexed_context.get("enhancements_prs", [])
     phase_fraction = _compute_phase_fraction(release_deadlines)
 
@@ -281,7 +276,13 @@ def _check_development_phase_risks(
     prs_by_number = {pr.get("number"): pr for pr in prs_index if isinstance(pr, dict)}
 
     # Check each board VEP for implementation status
-    for vep_issue_num, board_vep in board_veps.items():
+    for vep_key, board_vep in board_veps.items():
+        # Board keys may be str (JSON cache round-trip) while the PR index's
+        # vep_issue_number is int - compare on the int tracking id.
+        try:
+            vep_issue_num = int(vep_key)
+        except (TypeError, ValueError):
+            continue
         status = board_vep.get("fields", {}).get("Status", "")
 
         # Only check tracked VEPs
@@ -300,22 +301,8 @@ def _check_development_phase_risks(
                 impl_pr_numbers.add(pr_num)
                 impl_prs.append(pr)
 
-        # Source 2: VEP-to-PR mappings (PRs with "vep-N" in title/body)
-        vep_num_str = str(vep_issue_num)
-        for pr in vep_to_pr_mappings.get(vep_num_str, []):
-            pr_num = pr.get("number")
-            base_ref = pr.get("base_ref")
-            if not base_ref and pr_num:
-                idx = prs_by_number.get(pr_num)
-                if idx:
-                    base_ref = idx.get("base_ref")
-            if base_ref and base_ref not in ("main", "master"):
-                continue
-            if pr_num and pr_num not in impl_pr_numbers:
-                impl_pr_numbers.add(pr_num)
-                impl_prs.append(pr)
-
-        # Source 3: prs_index by vep_issue_number (PRs referencing tracking issue)
+        # Self-declared PRs: prs_index by vep_issue_number (PRs referencing
+        # the tracking issue)
         for pr in prs_index:
             if isinstance(pr, dict) and pr.get("vep_issue_number") == vep_issue_num:
                 pr_num = pr.get("number")
@@ -340,7 +327,7 @@ def _check_development_phase_risks(
             if proposal_merged:
                 risk_level = "low" if phase_fraction < 0.6 else "medium"
             else:
-                risk_level = "high" if days_to_cf <= 7 else "medium"
+                risk_level = "high" if days_to_cf <= 0 else "medium"
 
             risks_by_vep[vep_issue_num] = {
                 "has_risks": True,
@@ -349,7 +336,7 @@ def _check_development_phase_risks(
                 "proposal_merged": proposal_merged,
                 "days_to_deadline": days_to_cf,
                 "days_to_cf": days_to_cf,
-                "near_deadline": days_to_cf <= DEVELOPMENT_PHASE_THRESHOLDS["deadline_extension_days"],
+                "near_deadline": days_to_cf <= 0,
                 "risk_level": risk_level,
             }
             log(f"Development risk: VEP {vep_issue_num} - no implementation PRs (proposal_merged={proposal_merged}, phase={phase_fraction:.0%}, risk={risk_level})", node="check_phase_risks")
@@ -421,7 +408,7 @@ def _check_development_phase_risks(
 
         if stale_prs:
             proposal_merged = _check_proposal_merged(vep_issue_num, enhancements_prs)
-            near_deadline = days_to_cf <= DEVELOPMENT_PHASE_THRESHOLDS["deadline_extension_days"]
+            near_deadline = days_to_cf <= 0
             any_unaddressed = any(p.get("changes_requested_unaddressed") for p in stale_prs)
 
             if any_unaddressed:

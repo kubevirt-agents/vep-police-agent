@@ -131,11 +131,11 @@ def github(monkeypatch):
 
 
 def _enhancements_prs():
-    return indexer.index_enhancements_prs(days_back=None, fetch_reviews=False)
+    return indexer.index_enhancements_prs(fetch_reviews=False)
 
 
 def _kubevirt_prs():
-    return indexer.index_kubevirt_prs(days_back=None, fetch_reviews=False)
+    return indexer.index_kubevirt_prs(fetch_reviews=False)
 
 
 def _enhancements_issues():

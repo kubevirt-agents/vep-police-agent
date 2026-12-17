@@ -16,7 +16,6 @@ from unittest.mock import patch
 from nodes.analyze_combined import (
     _days_since,
     _impl_pr_summary,
-    _is_blocking_label,
     _is_bot_only_activity,
     analyze_combined_node,
 )
@@ -31,7 +30,8 @@ NOW = datetime(2026, 11, 22, tzinfo=UTC)
 
 
 def _make_pr(number: int, state: str = "open", labels: list[str] | None = None,
-             merged_at: datetime | None = None, conversation: dict | None = None) -> PRInfo:
+             merged_at: datetime | None = None, conversation: dict | None = None,
+             is_draft: bool = False) -> PRInfo:
     return PRInfo(
         number=number,
         title=f"PR #{number}",
@@ -43,6 +43,7 @@ def _make_pr(number: int, state: str = "open", labels: list[str] | None = None,
         merged_at=merged_at,
         labels=labels or [],
         conversation=conversation or {},
+        is_draft=is_draft,
     )
 
 
@@ -68,14 +69,22 @@ def _make_vep(impl_prs: list[PRInfo]) -> VEPInfo:
     )
 
 
-def test_is_blocking_label():
-    assert _is_blocking_label("do-not-merge/hold")
-    assert _is_blocking_label("do-not-merge/blocked")
-    assert _is_blocking_label("lifecycle/rotten")
-    assert _is_blocking_label("needs-rebase")
-    assert not _is_blocking_label("lifecycle/stale")
-    assert not _is_blocking_label("sig/compute")
-    assert not _is_blocking_label("approved-vep")
+def test_blocking_labels_cover_dco_and_lifecycle():
+    """The blocked-implementation guard must see failing DCO and lifecycle
+    labels as blockers, not only holds, rebase and rotten."""
+    dco = _make_pr(101, labels=["dco-signoff: no", "sig/compute"])
+    stale = _make_pr(102, labels=["lifecycle/stale"])
+    healthy = _make_pr(103, labels=["lgtm", "approved", "size/L"])
+    draft = _make_pr(104, is_draft=True)
+
+    summary = _impl_pr_summary(_make_vep([dco, stale, healthy, draft]), BOUNDARY)
+
+    by_number = {e["number"]: e["blocking_labels"] for e in summary}
+    assert by_number[101] == ["dco-signoff: no"]
+    assert by_number[102] == ["lifecycle/stale"]
+    assert by_number[103] == []
+    draft_entry = next(e for e in summary if e["number"] == 104)
+    assert draft_entry["is_draft"] is True
 
 
 def test_is_bot_only_activity():
@@ -102,8 +111,12 @@ def test_impl_pr_summary_carries_blockers_and_staleness():
         "last_comment_author": "kubevirt-commenter-bot",
         "approved_count": 0,
         "changes_requested_unaddressed": False,
+        "waiting_on": "author",
+        "waiting_reason": "blocked by dco-signoff: no",
+        "waiting_days": 88,
     }
-    held = _make_pr(19638, labels=["do-not-merge/hold", "sig/compute"], conversation=conversation)
+    held = _make_pr(19638, labels=["do-not-merge/hold", "dco-signoff: no", "sig/compute"],
+                    conversation=conversation)
     vep = _make_vep([held])
 
     summary = _impl_pr_summary(vep, BOUNDARY)
@@ -112,11 +125,15 @@ def test_impl_pr_summary_carries_blockers_and_staleness():
     entry = summary[0]
     assert entry["number"] == 19638
     assert entry["state"] == "open"
-    assert entry["blocking_labels"] == ["do-not-merge/hold"]
+    assert entry["blocking_labels"] == ["do-not-merge/hold", "dco-signoff: no"]
     assert entry["days_since_last_commit"] == 88
     assert entry["days_since_last_human_activity"] == 4
     assert entry["recent_activity_bot_only"] is True
     assert entry["approved_count"] == 0
+    assert entry["waiting_on"] == "author"
+    assert entry["waiting_reason"] == "blocked by dco-signoff: no"
+    assert entry["waiting_days"] == 88
+    assert entry["is_draft"] is False
 
 
 def test_impl_pr_summary_filters_to_current_release():
@@ -156,6 +173,7 @@ def _run_analyze(vep: VEPInfo, release_phase: str, context: dict | None = None) 
     def fake_invoke(op_name, batch_context, system_prompt, user_prompt, response_model, use_tools=False):
         captured["batch_context"] = batch_context
         captured["user_prompt"] = user_prompt
+        captured["system_prompt"] = system_prompt
         return AnalyzeAttentionResponse(
             analyses=[], alerts=[], general_insights=[], sheets_need_update=False,
         )
@@ -174,6 +192,9 @@ def test_design_phase_swaps_impl_prs_for_summary():
         "last_comment_author": "kubevirt-commenter-bot",
         "approved_count": 0,
         "changes_requested_unaddressed": False,
+        "waiting_on": "reviewers",
+        "waiting_reason": "awaiting review",
+        "waiting_days": 88,
     })
     vep = _make_vep([held])
     vep.board_fields = {"impl_prs": [{"number": 999}], "fields": {}}
@@ -187,9 +208,30 @@ def test_design_phase_swaps_impl_prs_for_summary():
     assert [e["number"] for e in summary] == [19638]
     assert summary[0]["blocking_labels"] == ["do-not-merge/hold"]
     assert summary[0]["recent_activity_bot_only"] is True
+    assert summary[0]["waiting_on"] == "reviewers"
+    assert summary[0]["waiting_days"] == 88
     # The guard text must be present in the prompt the model receives.
     assert "BLOCKED IMPL" in captured["user_prompt"]
     assert "STAGE GAP" in captured["user_prompt"]
+
+
+def test_prompt_describes_waiting_state_and_drops_is_stale():
+    """The system prompt must teach the model the code-computed turn fields
+    and must no longer ask for an is_stale output (deleted with _STALE_DAYS)."""
+    vep = _make_vep([_make_pr(19638, labels=["needs-rebase"])])
+
+    captured = _run_analyze(vep, "design")
+    system_prompt = captured["system_prompt"]
+
+    for field in ("waiting_on", "waiting_days", "waiting_reason",
+                  "days_since_author_activity", "blocking_labels", "is_draft"):
+        assert field in system_prompt
+    # The impl_pr_summary field list must match what the summary carries.
+    for field in ("recent_activity_bot_only", "approved_count",
+                  "changes_requested_unaddressed", "days_since_last_commit"):
+        assert field in system_prompt
+    assert "is_stale" not in system_prompt
+    assert "whose turn" in system_prompt
 
 
 def test_non_design_phase_keeps_full_impl_prs():

@@ -121,10 +121,17 @@ class PRInfo(BaseModel):
     # blocking labels feed the "implementation is demonstrably blocked" guard.
     labels: list[str] = []
 
+    # Draft PRs are the author's unfinished work: never "awaiting review".
+    # From the PR listings (both repos) and the conversation fetch.
+    is_draft: bool = False
+
     # Grounded conversation signals (see services.indexer.derive_pr_conversation_signals):
-    # reviews, approved_count, changes_requested_count, changes_requested_unaddressed,
+    # author, reviews, approved_count, changes_requested_count, changes_requested_unaddressed,
     # unaddressed_by, last_comment_author, last_comment_date,
-    # days_since_last_human_activity, last_commit_pushed_at. Empty dict if not enriched.
+    # days_since_last_human_activity, last_commit_pushed_at, is_draft, labels,
+    # blocking_labels, has_lgtm, has_approved, approved_vep_labeled_at,
+    # commit_count, waiting_on, waiting_reason, waiting_days,
+    # days_since_author_activity, recent_comments. Empty dict if not enriched.
     conversation: dict[str, Any] = Field(default_factory=dict)
 
     # Full GitHub API response stored here for reference
@@ -154,6 +161,43 @@ class IssueInfo(BaseModel):
 
     class Config:
         extra = "allow"  # Allow extra fields from GitHub API
+
+class VEPPostFreeze(BaseModel):
+    """The Code-Freeze merge policy for a VEP's implementation PRs.
+
+    kubevirt's freeze is selective and bounded: during the Code Freeze
+    window (Code Freeze to Code Thaw, when merging rules return to normal)
+    only impl PRs on a merge route - approved-vep, a critical bugfix
+    (kind/bug or kind/flake with priority/critical-urgent) or a granted
+    freeze exception - may merge, so an open impl PR on a route is awaiting
+    merge - not incomplete and not lacking an exception. Computed in code
+    from the release schedule and PR labels, never guessed by the LLM. None
+    on a VEP restored from an older state cache means the fact was not
+    computed.
+    """
+    in_code_freeze: bool = False  # Inside the [Code Freeze, Code Thaw) window (False when unknown)
+    merge_eligible_impl_prs: list[int] = []  # Open impl PRs on a freeze merge route
+    merge_blocked_impl_prs: list[int] = []  # Open impl PRs without one, not mergeable while frozen
+
+
+class RelatedVEP(BaseModel):
+    """Another VEP linked to this one, found in code at discovery time.
+
+    The evidence lines say how the index links the two (see
+    services.related_veps). The other fields snapshot the related VEP's own
+    code-computed facts at discovery time, so a related VEP outside the
+    analyzed set (off this release's board, or left out of a --veps subset)
+    still has a state line.
+    """
+    tracking_issue_id: int
+    title: str
+    evidence: list[str] = []
+    on_board: bool = False  # On this release's board
+    tracker_state: str = "open"  # Tracking issue state, "open" or "closed"
+    status: str | None = None  # Board Status ("unset" when empty), None off the board
+    scope: str | None = None  # Code-computed scope, None when not computed
+    target_stage: str | None = None  # Resolved target stage, None when not computed
+
 
 class VEPContext(BaseModel):
     """Raw context data fetched by monitoring nodes.
@@ -220,6 +264,15 @@ class VEPInfo(BaseModel):
     # three-weeks-before-a-freeze window, else "watch". None when not silent.
     owner_silent_band: Literal['watch', 'needs_attention'] | None = None
 
+    # Code-Freeze merge policy for the implementation PRs (see
+    # VEPPostFreeze), computed in code at discovery time.
+    post_freeze: VEPPostFreeze | None = None
+
+    # Other VEPs the index links to this one (sub-issue links, trackers or
+    # proposals naming each other, proposals editing each other's design
+    # directory), computed in code at discovery time.
+    related_veps: list[RelatedVEP] = []
+
 
     # Flexible extensions - structure varies, so Dict allows flexibility
     target_release: str | None = None  # Target release version (e.g., "v1.8")
@@ -254,6 +307,7 @@ class VEPState(TypedDict):
     # State management
     alerts: Annotated[list[dict[str, Any]], concat_list_reducer]  # Alerts queued for notification (deadline warnings, compliance issues, etc.) - concatenated from parallel nodes
     alert_summary_text: str | None  # Human-readable summary text for email alerts
+    board_hygiene: list[str]  # Board hygiene digest lines from fetch_veps (human fields, release team)
     general_insights: Annotated[list[str], concat_list_reducer]  # General insights and patterns across all VEPs (overall release health, trends, cross-VEP patterns) - each insight as a separate string
     vep_summary_table: list[dict[str, Any]]  # Per-VEP summary table (urgency, status, PR links) built by analyze_combined
     detected_changes: dict[str, Any] | None  # Changes detected vs previous run (from detect_changes node)

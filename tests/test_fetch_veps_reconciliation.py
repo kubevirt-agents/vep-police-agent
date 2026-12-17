@@ -81,7 +81,6 @@ def _indexed_context():
         "vep_files_index": [],
         "enhancements_prs": [],
         "prs_index": [_pr(18750, vep_issue_number=25)],
-        "vep_to_pr_mappings": {},
     }
 
 
@@ -127,7 +126,6 @@ def test_reconciliation_tracker_body_comes_from_the_board_query(monkeypatch, boa
             "vep_files_index": [],
             "enhancements_prs": [],
             "prs_index": [_pr(18750, vep_issue_number=None)],
-            "vep_to_pr_mappings": {},
         }
 
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
@@ -141,6 +139,46 @@ def test_reconciliation_tracker_body_comes_from_the_board_query(monkeypatch, boa
     # Ambiguous enumeration with no self-ref: assigned to neither VEP.
     assert {pr.number for pr in vep_25.implementation_prs} == set()
     assert {pr.number for pr in vep_416.implementation_prs} == set()
+
+
+def _single_tracker_context(board_key, pr):
+    return {
+        "current_release": "v1.11",
+        "board_veps": {board_key(4242): _board_item("VEP 4242: Foo", [])},
+        "issues_index": [_issue(4242, "VEP 4242: Foo", "no PR list here")],
+        "vep_files_index": [],
+        "enhancements_prs": [],
+        "prs_index": [pr],
+    }
+
+
+def test_vep_mention_alone_does_not_attribute_an_impl_pr(monkeypatch):
+    """A kubevirt PR that only mentions the VEP in its title (no tracker
+    declaration, not listed by the tracker) is not the VEP's implementation:
+    the attribution layer's PR sets are the only PR facts."""
+    mention = _pr(424500, vep_issue_number=None)
+    mention["title"] = "vep-4242: unrelated cleanup"
+    context = _single_tracker_context(int, mention)
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: context)
+
+    result = fetch_veps_module.fetch_veps_node({})
+
+    assert {pr.number for pr in _by_tracking_id(result["veps"], 4242).implementation_prs} == set()
+
+
+@pytest.mark.parametrize("board_key", [int, str], ids=["int-keys", "str-keys"])
+def test_self_declared_impl_pr_attributed_for_any_board_key_type(monkeypatch, board_key):
+    """A PR declaring its tracker belongs to the VEP whether the board keys
+    are int (a freshly built index) or str (the JSON index-cache round-trip
+    every cached cycle reads)."""
+    context = _single_tracker_context(board_key, _pr(424501, vep_issue_number=4242))
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: context)
+
+    result = fetch_veps_module.fetch_veps_node({})
+
+    assert {pr.number for pr in _by_tracking_id(result["veps"], 4242).implementation_prs} == {424501}
 
 
 def _pr_with_candidates(number, vep_issue_number, candidates):
@@ -186,7 +224,6 @@ def test_post_ga_cleanup_pr_not_added_to_state(monkeypatch):
             "vep_files_index": [],
             "enhancements_prs": [],
             "prs_index": [_pr(18715, vep_issue_number=None)],
-            "vep_to_pr_mappings": {},
         }
 
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
@@ -217,7 +254,6 @@ def test_off_board_declaring_pr_dropped_from_state(monkeypatch):
             "vep_files_index": [],
             "enhancements_prs": [],
             "prs_index": [_pr_with_candidates(18727, 349, [349])],
-            "vep_to_pr_mappings": {},
         }
 
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
@@ -264,7 +300,6 @@ def test_tracker_listed_proposal_pr_added_to_state(monkeypatch):
                  "title": "Auto provision backup PVCs"},
             ],
             "prs_index": [],
-            "vep_to_pr_mappings": {},
         }
 
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
@@ -272,3 +307,39 @@ def test_tracker_listed_proposal_pr_added_to_state(monkeypatch):
     result = fetch_veps_module.fetch_veps_node({})
     vep_416 = _by_tracking_id(result["veps"], 416)
     assert {pr.number for pr in vep_416.enhancement_prs} == {527}
+
+
+def test_previous_attention_threaded_onto_rebuilt_veps():
+    """The previous cycle's computed level and LLM move survive the fetch
+    rebuild as code-only memory for the move-hysteresis check."""
+    from types import SimpleNamespace
+
+    def _existing(vep_id, computed, move):
+        return SimpleNamespace(tracking_issue_id=vep_id,
+                               analysis={"attention": {
+                                   "attention_level": "watch",
+                                   "computed_level": computed,
+                                   "level_move": move,
+                               }})
+
+    existing = [
+        _existing(7031, "watch", {"direction": 1, "reason_code": "CONTESTED", "applied": True}),
+        _existing(7032, "ok", None),
+        SimpleNamespace(tracking_issue_id=7033, analysis={}),  # nothing computed yet
+    ]
+    rebuilt = [
+        SimpleNamespace(tracking_issue_id=7031, analysis={}),
+        SimpleNamespace(tracking_issue_id=7032, analysis={}),
+        SimpleNamespace(tracking_issue_id=7033, analysis={}),
+        SimpleNamespace(tracking_issue_id=7034, analysis={}),  # new on the board
+    ]
+
+    fetch_veps_module._carry_previous_attention(existing, rebuilt)
+
+    assert rebuilt[0].analysis["previous_attention"] == {
+        "computed_level": "watch",
+        "level_move": {"direction": 1, "reason_code": "CONTESTED", "applied": True},
+    }
+    assert rebuilt[1].analysis["previous_attention"] == {"computed_level": "ok", "level_move": None}
+    assert rebuilt[2].analysis == {}
+    assert rebuilt[3].analysis == {}

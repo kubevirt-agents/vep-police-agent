@@ -132,7 +132,7 @@ class TestEnhancementsPrsListing:
         draft_pr = _gql_pr(532, is_draft=True)
         _stub_graphql(monkeypatch, prs={"nodes": [merged_pr, draft_pr], "totalCount": 2})
 
-        prs = indexer.index_enhancements_prs(days_back=None, fetch_reviews=False)
+        prs = indexer.index_enhancements_prs(fetch_reviews=False)
 
         by_number = {p["number"]: p for p in prs}
         assert by_number[531]["state"] == "merged"
@@ -150,7 +150,7 @@ class TestEnhancementsPrsListing:
         _stub_graphql(monkeypatch, prs={"nodes": [_gql_pr(531)], "totalCount": 358})
 
         signals: list[str] = []
-        indexer.index_enhancements_prs(days_back=None, fetch_reviews=False, completeness=signals)
+        indexer.index_enhancements_prs(fetch_reviews=False, completeness=signals)
 
         assert len(signals) == 1
         assert "1 of 358" in signals[0]
@@ -172,7 +172,7 @@ class TestEnhancementsPrsListing:
             lambda msg, **kw: (warnings.append(msg), real_log(msg, **kw))[1],
         )
 
-        prs = indexer.index_enhancements_prs(days_back=None, fetch_reviews=False)
+        prs = indexer.index_enhancements_prs(fetch_reviews=False)
 
         assert any("hygiene" in w.lower() and "#490" in w for w in warnings), warnings
         assert prs[0]["vep_issue_number"] == 489
@@ -293,7 +293,6 @@ class TestIndexIncompleteAlert:
                 "vep_files_index": [],
                 "enhancements_prs": [],
                 "prs_index": [],
-                "vep_to_pr_mappings": {},
                 "index_completeness": ["kubevirt/enhancements issues: indexed 1 of 200"],
             }
 
@@ -317,7 +316,6 @@ class TestIndexIncompleteAlert:
                 "vep_files_index": [],
                 "enhancements_prs": [],
                 "prs_index": [],
-                "vep_to_pr_mappings": {},
                 "index_completeness": [],
             }
 
@@ -376,7 +374,7 @@ class TestMcpFallbackWhenGraphqlFails:
 
         self._install_mcp(monkeypatch, [_FakeTool("list_pull_requests", list_pull_requests)])
 
-        prs = indexer.index_enhancements_prs(days_back=None, fetch_reviews=False)
+        prs = indexer.index_enhancements_prs(fetch_reviews=False)
 
         assert [p["number"] for p in prs] == [531]
         assert prs[0]["labels"] == ["lgtm"]

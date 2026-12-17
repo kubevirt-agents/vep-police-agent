@@ -5,10 +5,11 @@ analyze_combined used to request (400 INVALID_ARGUMENT), so analyze_combined
 now asks the LLM for a lean AnalyzeAttentionResponse (tracking_issue_id +
 attention per VEP) and merges it onto the existing in-memory VEP objects.
 
-Covers: attention merged onto the correct original VEP by tracking_issue_id,
-a deterministic-prefill VEP preserved against LLM overwrite, a VEP the
-LLM omitted getting fallback attention, and the prompt no longer escalating
-on labels or board Status.
+The attention LEVEL is computed in code before the LLM runs; these tests
+cover the one-level adjustment protocol: moves need a reason code, wider
+moves are clamped, hysteresis holds a non-repeated move, dropped VEPs keep
+the computed verdict, and the LLM payload carries the computed level but
+never the prior analysis.
 """
 
 from datetime import UTC, datetime
@@ -21,20 +22,10 @@ from services.response_models import (
     VEPAttention,
     VEPAttentionUpdate,
 )
-from state import VEPActivity, VEPCompliance, VEPInfo, VEPMilestone
+from state import PRInfo, VEPActivity, VEPCompliance, VEPInfo, VEPMilestone
 
 
-def _make_vep(tracking_issue_id: int, name: str, deterministic: bool = False) -> VEPInfo:
-    analysis = {}
-    if deterministic:
-        analysis = {
-            "_deterministic_attention": True,
-            "attention": VEPAttention(
-                attention_level=AttentionLevel.NEEDS_ATTENTION,
-                health_summary="Pre-assessed deterministically.",
-                phase="development",
-            ).model_dump(mode="json"),
-        }
+def _make_vep(tracking_issue_id: int, name: str, analysis=None) -> VEPInfo:
     return VEPInfo(
         tracking_issue_id=tracking_issue_id,
         name=name,
@@ -51,8 +42,25 @@ def _make_vep(tracking_issue_id: int, name: str, deterministic: bool = False) ->
         compliance=VEPCompliance(tracker_closed=False, prs_linked=True, labels_valid=True),
         activity=VEPActivity(last_activity=datetime.now(UTC), days_since_update=1),
         tracking_issue=None,
-        analysis=analysis,
+        analysis=analysis or {},
     )
+
+
+def _prev_attention(computed="watch", move=None):
+    """A previous run's attention as restored from the state cache."""
+    attention = {
+        "attention_level": computed,
+        "attention_reasons": [],
+        "health_summary": "Previous verdict.",
+        "compliance_flags": [],
+        "suggested_action": None,
+        "staleness": {"days_since_human_activity": None},
+        "phase": "development",
+        "computed_level": computed,
+    }
+    if move:
+        attention["level_move"] = move
+    return {"attention": attention}
 
 
 def _indexed_context():
@@ -65,7 +73,22 @@ def _indexed_context():
     }
 
 
+def _llm(llm_response):
+    """The batch call answers llm_response; any other call (the comment
+    rewrite) gets an empty answer of the model it asks for."""
+    def invoke(op_name, context, system_prompt, user_prompt, response_model, use_tools=False):
+        return llm_response if response_model is AnalyzeAttentionResponse else response_model()
+    return invoke
+
+
+def _run(veps, llm_response):
+    with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
+         patch("nodes.analyze_combined.invoke_llm_check", side_effect=_llm(llm_response)):
+        return analyze_combined_node({"veps": veps, "last_check_times": {}})
+
+
 def test_llm_attention_merged_onto_correct_vep_by_id():
+    # Development phase, no impl PRs, mid-phase: the computed level is watch.
     vep_a = _make_vep(1, "vep-0001")
     vep_b = _make_vep(2, "vep-0002")
 
@@ -75,14 +98,15 @@ def test_llm_attention_merged_onto_correct_vep_by_id():
                 tracking_issue_id=1,
                 attention=VEPAttention(
                     attention_level=AttentionLevel.WATCH,
-                    health_summary="Watch vep-0001.",
+                    health_summary="No implementation PRs yet.",
+                    suggested_action="owner to open the implementation PRs",
                     phase="development",
                 ),
             ),
             VEPAttentionUpdate(
                 tracking_issue_id=2,
                 attention=VEPAttention(
-                    attention_level=AttentionLevel.OK,
+                    attention_level=AttentionLevel.WATCH,
                     health_summary="vep-0002 is fine.",
                     phase="development",
                 ),
@@ -93,46 +117,167 @@ def test_llm_attention_merged_onto_correct_vep_by_id():
         sheets_need_update=False,
     )
 
-    with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
-         patch("nodes.analyze_combined.invoke_llm_check", return_value=llm_response):
-        result = analyze_combined_node({"veps": [vep_a, vep_b], "last_check_times": {}})
+    result = _run([vep_a, vep_b], llm_response)
 
     updated = {v.tracking_issue_id: v for v in result["veps"]}
     assert updated[1].analysis["attention"]["attention_level"] == "watch"
-    assert updated[1].analysis["attention"]["health_summary"] == "Watch vep-0001."
-    assert updated[2].analysis["attention"]["attention_level"] == "ok"
+    assert updated[1].analysis["attention"]["health_summary"] == "No implementation PRs yet."
+    assert updated[2].analysis["attention"]["attention_level"] == "watch"
+    assert updated[2].analysis["attention"]["computed_level"] == "watch"
 
 
-def test_deterministic_attention_is_preserved_against_llm_overwrite():
-    vep = _make_vep(3, "vep-0003", deterministic=True)
+def test_computed_level_stored_before_the_llm_runs():
+    vep = _make_vep(3, "vep-0003")
+    captured = {}
 
-    llm_response = AnalyzeAttentionResponse(
-        analyses=[
-            VEPAttentionUpdate(
-                tracking_issue_id=3,
-                attention=VEPAttention(
-                    attention_level=AttentionLevel.OK,
-                    health_summary="LLM thinks it's fine.",
-                    phase="development",
-                ),
-            ),
-        ],
-        alerts=[],
-        general_insights=[],
-        sheets_need_update=False,
-    )
+    def fake_invoke(op_name, batch_context, system_prompt, user_prompt, response_model, use_tools=False):
+        captured["vep"] = batch_context["veps"][0]
+        return AnalyzeAttentionResponse()
 
     with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
-         patch("nodes.analyze_combined.invoke_llm_check", return_value=llm_response):
-        result = analyze_combined_node({"veps": [vep], "last_check_times": {}})
+         patch("nodes.analyze_combined.invoke_llm_check", side_effect=fake_invoke):
+        analyze_combined_node({"veps": [vep], "last_check_times": {}})
 
-    updated = result["veps"][0]
-    assert updated.analysis["attention"]["attention_level"] == "needs_attention"
-    assert updated.analysis["attention"]["health_summary"] == "Pre-assessed deterministically."
+    # The payload carries the computed level as a fact and never the prior
+    # analysis (previous urgency is change-detection state, not prompt input).
+    assert "analysis" not in captured["vep"]
+    assert captured["vep"]["computed_attention"]["level"] == "watch"
 
 
-def test_vep_missing_from_llm_response_gets_fallback_attention():
+def test_llm_move_one_level_with_reason_code_applies():
     vep = _make_vep(4, "vep-0004")
+    llm_response = AnalyzeAttentionResponse(
+        analyses=[VEPAttentionUpdate(
+            tracking_issue_id=4,
+            attention=VEPAttention(
+                attention_level=AttentionLevel.NEEDS_ATTENTION,
+                health_summary="Contested.",
+                phase="development",
+                level_move_reason="CONTESTED",
+            ),
+        )],
+    )
+
+    _run([vep], llm_response)
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "needs_attention"
+    assert attention["computed_level"] == "watch"
+    assert attention["level_move"] == {"direction": 1, "reason_code": "CONTESTED", "applied": True}
+
+
+def test_llm_move_without_reason_code_is_rejected():
+    vep = _make_vep(5, "vep-0005")
+    llm_response = AnalyzeAttentionResponse(
+        analyses=[VEPAttentionUpdate(
+            tracking_issue_id=5,
+            attention=VEPAttention(
+                attention_level=AttentionLevel.NEEDS_ATTENTION,
+                health_summary="Escalated without a code.",
+                phase="development",
+            ),
+        )],
+    )
+
+    _run([vep], llm_response)
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "watch"
+    assert attention.get("level_move") is None
+
+
+def test_llm_move_wider_than_one_level_is_clamped():
+    vep = _make_vep(6, "vep-0006")
+    # Early phase, no impl PRs: the computed level is ok; the LLM jumping
+    # straight to needs_attention is two steps wide and gets clamped.
+    context = {**_indexed_context(), "phase_detail": {"fraction_through_phase": 0.1}}
+    llm_response = AnalyzeAttentionResponse(
+        analyses=[VEPAttentionUpdate(
+            tracking_issue_id=6,
+            attention=VEPAttention(
+                attention_level=AttentionLevel.NEEDS_ATTENTION,
+                health_summary="Two levels up.",
+                phase="development",
+                level_move_reason="CONTESTED",
+            ),
+        )],
+    )
+
+    with patch("nodes.analyze_combined.create_indexed_context", return_value=context), \
+         patch("nodes.analyze_combined.invoke_llm_check", return_value=llm_response):
+        analyze_combined_node({"veps": [vep], "last_check_times": {}})
+
+    assert vep.analysis["attention"]["attention_level"] == "ok"
+
+
+def test_hysteresis_holds_a_non_repeated_move():
+    # Previous run: computed watch, no move attempted. This run the LLM
+    # moves -1: the computed level is unchanged, so the move is held.
+    vep = _make_vep(7, "vep-0007", analysis=_prev_attention(computed="watch"))
+    llm_response = AnalyzeAttentionResponse(
+        analyses=[VEPAttentionUpdate(
+            tracking_issue_id=7,
+            attention=VEPAttention(
+                attention_level=AttentionLevel.OK,
+                health_summary="Settled.",
+                phase="development",
+                level_move_reason="SETTLED",
+            ),
+        )],
+    )
+
+    _run([vep], llm_response)
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "watch"
+    assert attention["level_move"] == {"direction": -1, "reason_code": "SETTLED", "applied": False}
+
+
+def test_hysteresis_applies_a_repeated_move():
+    # Previous run attempted the same -1 move (held); repeating it applies.
+    vep = _make_vep(8, "vep-0008", analysis=_prev_attention(
+        computed="watch", move={"direction": -1, "reason_code": "SETTLED", "applied": False}))
+    llm_response = AnalyzeAttentionResponse(
+        analyses=[VEPAttentionUpdate(
+            tracking_issue_id=8,
+            attention=VEPAttention(
+                attention_level=AttentionLevel.OK,
+                health_summary="Settled.",
+                phase="development",
+                level_move_reason="SETTLED",
+            ),
+        )],
+    )
+
+    _run([vep], llm_response)
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "ok"
+    assert attention["level_move"]["applied"] is True
+
+
+def test_hysteresis_ignored_when_computed_level_changed():
+    # Fresh facts: the previous computed level differs, a move applies at once.
+    vep = _make_vep(9, "vep-0009", analysis=_prev_attention(computed="needs_attention"))
+    llm_response = AnalyzeAttentionResponse(
+        analyses=[VEPAttentionUpdate(
+            tracking_issue_id=9,
+            attention=VEPAttention(
+                attention_level=AttentionLevel.OK,
+                health_summary="Settled.",
+                phase="development",
+                level_move_reason="SETTLED",
+            ),
+        )],
+    )
+
+    _run([vep], llm_response)
+
+    assert vep.analysis["attention"]["attention_level"] == "ok"
+
+
+def test_vep_missing_from_llm_response_keeps_computed_attention():
+    vep = _make_vep(10, "vep-0010")
 
     llm_response = AnalyzeAttentionResponse(
         analyses=[],  # LLM produced nothing for this VEP
@@ -141,17 +286,88 @@ def test_vep_missing_from_llm_response_gets_fallback_attention():
         sheets_need_update=False,
     )
 
-    with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
-         patch("nodes.analyze_combined.invoke_llm_check", return_value=llm_response):
-        result = analyze_combined_node({"veps": [vep], "last_check_times": {}})
+    _run([vep], llm_response)
 
-    updated = result["veps"][0]
-    # development phase, no implementation PRs, mid-phase (fraction 0.5 < 0.6) -> watch
-    assert updated.analysis["attention"]["attention_level"] == "watch"
+    # Development phase, no implementation PRs, mid-phase (fraction 0.5):
+    # the computed verdict is watch and stays as the fallback.
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "watch"
+    assert attention["computed_level"] == "watch"
 
 
-def test_prompt_does_not_escalate_on_labels_or_board_status():
-    vep = _make_vep(5, "vep-0005")
+def test_alternating_llm_moves_across_cycles_do_not_reach_the_board():
+    # Cycle 1: no prior memory, the LLM escalates - the move applies.
+    vep = _make_vep(12, "vep-0012")
+    escalate = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
+        tracking_issue_id=12,
+        attention=VEPAttention(attention_level=AttentionLevel.NEEDS_ATTENTION,
+                               health_summary="Contested.", phase="development",
+                               level_move_reason="CONTESTED"),
+    )])
+    _run([vep], escalate)
+    assert vep.analysis["attention"]["attention_level"] == "needs_attention"
+
+    # fetch_veps threads the cycle-1 level memory onto the rebuilt VEP.
+    carried = vep.analysis["attention"]
+    vep2 = _make_vep(12, "vep-0012", analysis={"previous_attention": {
+        "computed_level": carried["computed_level"],
+        "level_move": carried["level_move"],
+    }})
+    de_escalate = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
+        tracking_issue_id=12,
+        attention=VEPAttention(attention_level=AttentionLevel.OK,
+                               health_summary="Settled.", phase="development",
+                               level_move_reason="SETTLED"),
+    )])
+    _run([vep2], de_escalate)
+
+    # Cycle 2 flips direction on an unchanged computed level: held, the
+    # board keeps the computed level.
+    attention = vep2.analysis["attention"]
+    assert attention["attention_level"] == "watch"
+    assert attention["level_move"] == {"direction": -1, "reason_code": "SETTLED", "applied": False}
+
+
+def test_compute_failure_renders_a_visible_watch(monkeypatch):
+    vep = _make_vep(13, "vep-0013")
+
+    def broken_compute(*_args, **_kwargs):
+        raise ValueError("boom")
+
+    monkeypatch.setattr("nodes.analyze_combined.compute_urgency", broken_compute)
+    _run([vep], AnalyzeAttentionResponse(analyses=[]))
+
+    # A failed computation must not render as a silent green row.
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "watch"
+    assert any("failed" in r["text"].lower() for r in attention["attention_reasons"])
+
+
+def test_all_merged_shortcut_reset_records_a_settled_move():
+    # Development phase, impl PRs all merged: the computed level is ok, the
+    # LLM escalates one step to watch, then the landed shortcut resets it
+    # and records the reset as a SETTLED move.
+    impl = PRInfo(number=7401, title="impl", url="https://example.com/7401",
+                  state="merged", created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
+                  author="author1", merged_at=datetime.now(UTC))
+    vep = _make_vep(14, "vep-0014")
+    vep.implementation_prs = [impl]
+
+    llm_response = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
+        tracking_issue_id=14,
+        attention=VEPAttention(attention_level=AttentionLevel.WATCH,
+                               health_summary="Contested.", phase="development",
+                               level_move_reason="CONTESTED"),
+    )])
+    _run([vep], llm_response)
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "ok"
+    assert attention["level_move"] == {"direction": -1, "reason_code": "SETTLED", "applied": True}
+
+
+def test_prompt_carries_the_level_protocol():
+    vep = _make_vep(11, "vep-0011")
 
     with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
          patch("nodes.analyze_combined.invoke_llm_check", return_value=AnalyzeAttentionResponse()) as llm:
@@ -160,7 +376,10 @@ def test_prompt_does_not_escalate_on_labels_or_board_status():
     _node, _context, system_prompt, user_prompt, _model = llm.call_args.args
     prompt = f"{system_prompt}\n{user_prompt}".lower()
     for removed in ("cross-domain reasoning", "close deadline", "escalate priority",
-                    "missing sig labels", "not yet tracked"):
+                    "missing sig labels", "not yet tracked", "_deterministic_attention"):
         assert removed not in prompt
+    for protocol in ("computed_attention", "level_move_reason", "contested", "stage_gap",
+                     "exactly one level", "hysteresis"):
+        assert protocol in prompt
     assert "owner to confirm v1.11 or drop it" in prompt
     assert "<current release>" not in prompt

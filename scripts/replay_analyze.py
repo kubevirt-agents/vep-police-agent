@@ -192,6 +192,9 @@ def main() -> int:
             "health_summary": attention.get("health_summary"),
             "suggested_action": attention.get("suggested_action"),
             "phase": attention.get("phase"),
+            "computed_level": attention.get("computed_level"),
+            "level_move": attention.get("level_move"),
+            "comment_source": attention.get("comment_source"),
         }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

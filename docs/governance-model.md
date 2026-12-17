@@ -47,7 +47,7 @@ urgent at 90% through Implementation than at 10%.
 | Impl, just started | no impl PRs yet | (none — normal) |
 | Impl, mid | impl PRs open & progressing | impl PR open but silent for weeks; changes-requested unaddressed |
 | Impl, near Code Freeze | bulk merged; only small backportable bugfix left | 0 impl PRs; core parts never opened; partial coverage of promised criteria |
-| Stabilization | impl merged; docs/tests landing | impl unmerged (won't make it); no exception requested |
+| Stabilization | impl merged or on a freeze merge route and awaiting merge; docs/tests landing | impl open without a freeze merge route (won't make it); no exception requested |
 | Any | reviews addressed, activity recent | stale / going-nowhere; negative reviewer sentiment |
 
 ### Already-designed and landed work
@@ -110,6 +110,52 @@ attention" only inside the three weeks before a freeze.
 | UNDECLARED (unconfirmed): no owner statement, committed Status or body target names the current release | "watch" (YELLOW) at most | owner to confirm the current release or drop it |
 | OUT of scope, even if still on the board | "ok" (GREEN) | release team to remove it from this release's board |
 
+## Attention levels
+
+The level is **computed in code** from the measured facts (scope, owner
+silence, per-PR turn state, attribution and release membership, phase
+position). The analysis LLM may keep the computed level or move it by
+**exactly one level**, and a move must carry a reason code; moves are
+counted, and a move only sticks when it repeats across runs on an unchanged
+computed level (hysteresis), so levels do not flip-flop on the board.
+
+Reason codes for a move: CONTESTED (+1, a standing approver or SIG objection
+the revision does not address), STAGE_GAP (+1, the merged or approved design
+does not cover the cycle's targeted stage), IMPL_BLOCKED (+1, implementation
+blocked or stalled beyond the computed facts), UNRESOLVED (+1, an open
+decision or long-parked state the code cannot see), PROGRESSING (-1, visible
+progress the facts under-weight), SETTLED (-1, landed or closed, nothing
+pending).
+
+The computed bands, by phase:
+
+| Phase / condition | Level |
+|---|---|
+| Design: no proposal for the targeted stage, owner inactive 21+ days, past half the phase | RED |
+| Design: proposal waiting on reviewers with no maintainer engagement for four weeks (14 days inside three weeks before a freeze) | RED |
+| Design: no proposal for the targeted stage yet, owner active | YELLOW |
+| Design: UNDECLARED with something open (unanswered ping, open PR, pending decision) - the phase band capped at watch | YELLOW |
+| Design: proposal waiting on reviewers 7-21 days, or only the final approval remains with implementation already open | YELLOW |
+| Design: proposal is the author's to advance (draft, hold, unaddressed change request, failing DCO) | YELLOW |
+| Design: design approved but implementation blocked, or approved yet stalled | YELLOW |
+| Design: design approved and progressing, proposal young, implementation visibly progressing, or only the final approval remains with nothing else in flight | GREEN |
+| Design: UNDECLARED with nothing open | GREEN |
+| OUT of scope | GREEN |
+| Implementation: no impl PRs from 60% of the phase | RED |
+| Implementation: impl PR blocked on the author 14+ days within 30 days of Code Freeze | RED |
+| Implementation: impl work active on a design that never merged (missed VEP Freeze) | RED |
+| Implementation: impl PRs waiting on maintainers, no engagement for four weeks (14 days near a freeze) | RED |
+| Implementation: open impl PRs with a named next actor | YELLOW |
+| Implementation: not started in the first quarter of the phase | GREEN |
+| Freeze window: open impl PR without a merge route (approved-vep or critical bugfix) and without an exception | RED |
+| Freeze window: merge-routed impl PR awaiting merge | YELLOW |
+
+Waiting on maintainers: active human discussion in the last two weeks caps
+the level at YELLOW no matter how long the wait; "no maintainer response"
+means no review and no non-bot comment by anyone other than the PR author
+since the maintainers' turn started (the author's latest push, or the lgtm
+when only the approval remains).
+
 ## Policy & compliance checklist
 
 Enumerated from `kubevirt/enhancements` (feature-lifecycle, templates, README
@@ -121,7 +167,13 @@ exceptions). Flag violations as attention items:
 - **VEP template complete** (no unfilled required sections).
 - **Release sign-off** checklist satisfied for the target stage.
 - Stage duration guidance (warn only): Alpha ≤ 1–2 releases, Beta ≤ 1–3.
-- Post-freeze work needs an **exception** requested via the kubevirt-dev list.
+- During the Code Freeze window (Code Freeze to **Code Thaw**, when merging
+  rules return to normal) only impl PRs on a merge route may merge:
+  **approved-vep**, a critical bugfix (**kind/bug** or **kind/flake** with
+  **priority/critical-urgent**), or a granted freeze exception. An open impl
+  PR on a route is **awaiting merge** - not incomplete and not lacking an
+  exception. Any other post-freeze work needs an **exception** requested via
+  the kubevirt-dev list.
 
 ## Attribution rules (context for reasoning)
 

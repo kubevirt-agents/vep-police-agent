@@ -19,8 +19,13 @@ def check_exceptions_node(state: VEPState) -> Any:
 
     This is a FETCH node using lightweight LLM. It:
     1. Searches for exception requests in kubevirt/enhancements
-    2. Checks for post-freeze work that might need exceptions
+    2. Checks for post-Enhancement-Freeze work that might need exceptions
     3. Stores raw exception data in vep.context.exceptions
+
+    Post-Code-Freeze activity is NOT fetched here: the freeze window and each
+    open impl PR's merge route are code-computed facts (VEPInfo post_freeze,
+    from the schedule and the PR labels) - the fetch LLM cannot see commits
+    and would only guess.
 
     NO analysis is done here - that's handled by analyze_combined.
     """
@@ -55,10 +60,8 @@ FETCH TASKS:
    - exception_issue_state: "open", "closed" or null
    - exception_labels: list of labels on exception issue
 
-3. Check for post-freeze activity:
+3. Check for post-Enhancement-Freeze activity:
    - has_post_ef_commits: bool (commits after Enhancement Freeze)
-   - has_post_cf_commits: bool (commits after Code Freeze)
-   - post_freeze_pr_numbers: list of PR numbers with post-freeze activity
 
 IMPORTANT: Do NOT analyze whether exceptions are needed, do NOT judge completeness.
 Just fetch the raw data. Exception analysis is done by a separate node.
@@ -80,7 +83,7 @@ Return context_updates with the raw exception data for each VEP."""
 First, search kubevirt/enhancements for exception-related issues.
 Then, for each VEP, return context_updates with:
 - exception_issue_number, exception_issue_state, exception_labels
-- has_post_ef_commits, has_post_cf_commits, post_freeze_pr_numbers"""
+- has_post_ef_commits"""
 
     # Invoke lightweight LLM to fetch data
     result = invoke_llm_fetch("check_exceptions", context, system_prompt, user_prompt, FetchResponse)

@@ -103,3 +103,34 @@ def _backported_before_ga(
         text = f"{pr.get('title') or ''} {pr.get('body_preview') or pr.get('body') or ''}"
         numbers.update(int(n) for n in _CHERRY_PICK_RE.findall(text))
     return frozenset(numbers)
+
+
+def classify_prs_by_release(impl_prs: list, boundary: ReleaseBoundary | None) -> tuple[list, list]:
+    """Classify implementation PRs as current-release vs previous-release work.
+
+    Previous-release work is git ancestry, not the Code Freeze date (see
+    ReleaseBoundary.is_previous). Returns (current_release_prs,
+    previous_release_prs). Closed-not-merged (abandoned) PRs are excluded
+    from both lists; unknown-state PRs are treated as current-release
+    (conservative) to prevent false exclusions when PR data is incomplete.
+    """
+    if boundary is None:
+        return impl_prs, []
+    current, previous = [], []
+    for pr in impl_prs:
+        if pr.state == "open":
+            current.append(pr)
+        elif pr.state == "merged" and pr.merged_at:
+            if boundary.is_previous(pr.number, pr.merged_at):
+                previous.append(pr)
+            else:
+                current.append(pr)
+        elif pr.state == "merged":
+            # merged_at not available - can't classify, treat as current (conservative)
+            current.append(pr)
+        elif pr.state == "closed":
+            pass  # closed-not-merged (abandoned): excluded from both lists
+        else:
+            # unknown or unrecognized state: treat as current (conservative)
+            current.append(pr)
+    return current, previous

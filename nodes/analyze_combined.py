@@ -5,31 +5,51 @@ This node has access to ALL context at once and does holistic reasoning.
 """
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
 from config.config import ANALYZE_USE_TOOLS
-from nodes.alert_formatting import build_markdown_table, build_vep_summary_table
-from services.indexer import create_indexed_context
+from nodes.alert_formatting import (
+    build_markdown_table,
+    build_vep_summary_table,
+    row_verdict,
+)
+from nodes.check_compliance import COMPLIANCE_FIELDS
+from services.comment_contract import (
+    COMMENT_RULES,
+    auto_comment,
+    build_fact_sheet,
+    person_logins,
+    render_comment,
+    validate_comment,
+)
+from services.indexer import create_indexed_context, is_blocking_label, is_bot_login
 from services.llm_helper import invoke_llm_check
-from services.release_membership import ReleaseBoundary, release_boundary
+from services.release_membership import (
+    ReleaseBoundary,
+    classify_prs_by_release,
+    release_boundary,
+)
 from services.response_models import (
     AnalyzeAttentionResponse,
     AttentionLevel,
+    CommentRewriteResponse,
     VEPAttention,
 )
+from services.urgency import (
+    NEEDS_ATTENTION,
+    OK,
+    WATCH,
+    compute_urgency,
+    days_to_next_freeze,
+)
 from services.utils import log
-from state import PRInfo, VEPState
+from state import PRInfo, RelatedVEP, VEPState
 
 _GOVERNANCE_MODEL_CACHE: str | None = None
-
-# Days without human activity beyond which a VEP/PR is considered stale.
-# Used only for the deterministic prefill/fallback layers - the LLM makes its
-# own phase-aware judgment via the governance model doc.
-_STALE_DAYS = 7
 
 
 def _load_governance_model() -> str:
@@ -43,41 +63,6 @@ def _load_governance_model() -> str:
             log(f"Could not load governance-model.md: {e}", node="analyze_combined", level="WARNING")
             _GOVERNANCE_MODEL_CACHE = ""
     return _GOVERNANCE_MODEL_CACHE
-
-
-def classify_prs_by_release(impl_prs: list[PRInfo], boundary: ReleaseBoundary | None) -> tuple[list[PRInfo], list[PRInfo]]:
-    """Classify implementation PRs as current-release vs previous-release work.
-
-    Previous-release work is git ancestry, not the Code Freeze date: a PR
-    merged to main at or before the previous release's branch point, or
-    backported to that release branch before its GA, shipped in the previous
-    release (services.release_membership.ReleaseBoundary.is_previous).
-
-    Returns (current_release_prs, previous_release_prs).
-    Closed-not-merged (abandoned) PRs are excluded from both lists.
-    Unknown-state PRs are treated as current-release (conservative) to prevent
-    false exclusions when PR data is incomplete.
-    """
-    if boundary is None:
-        return impl_prs, []
-    current, previous = [], []
-    for pr in impl_prs:
-        if pr.state == "open":
-            current.append(pr)
-        elif pr.state == "merged" and pr.merged_at:
-            if boundary.is_previous(pr.number, pr.merged_at):
-                previous.append(pr)
-            else:
-                current.append(pr)
-        elif pr.state == "merged":
-            # merged_at not available - can't classify, treat as current (conservative)
-            current.append(pr)
-        elif pr.state == "closed":
-            pass  # closed-not-merged (abandoned): excluded from both lists
-        else:
-            # unknown or unrecognized state: treat as current (conservative)
-            current.append(pr)
-    return current, previous
 
 
 def _classify_effective_impl_prs(vep, boundary: ReleaseBoundary | None) -> list[PRInfo]:
@@ -96,15 +81,6 @@ def _classify_effective_impl_prs(vep, boundary: ReleaseBoundary | None) -> list[
     if previous:
         return []
     return impl_prs
-
-
-def _is_blocking_label(label: str) -> bool:
-    """Return True if a PR label blocks merging (hold, rotten, needs-rebase)."""
-    return (
-        label.startswith("do-not-merge/")
-        or label == "lifecycle/rotten"
-        or label == "needs-rebase"
-    )
 
 
 def _days_since(timestamp: str | None, now: datetime) -> int | None:
@@ -126,8 +102,9 @@ def _impl_pr_summary(vep, boundary: ReleaseBoundary | None) -> list[dict[str, An
     Full implementation_prs are stripped during design phase (impl completeness
     is not judged there), but the "Already-designed and landed work" rule still
     needs impl BLOCKERS visible: a targeted stage whose implementation PRs are
-    on hold/rotten or stalled is not healthy, and the model must be able to
-    apply that guard. Each entry carries the guard-relevant fields only.
+    drafts, on hold, failing DCO or stalled is not healthy, and the model must
+    be able to apply that guard. Each entry carries the guard-relevant fields
+    only, including the code-computed whose-turn state.
     """
     now = datetime.now(UTC)
     summary = []
@@ -138,13 +115,17 @@ def _impl_pr_summary(vep, boundary: ReleaseBoundary | None) -> list[dict[str, An
             "number": pr.number,
             "title": pr.title,
             "state": pr.state,
-            "blocking_labels": [l for l in (pr.labels or []) if _is_blocking_label(l)],
+            "is_draft": pr.is_draft or bool(conversation.get("is_draft")),
+            "blocking_labels": [l for l in (pr.labels or []) if is_blocking_label(l)],
             "days_since_last_commit": _days_since(last_commit_at, now),
             "days_since_last_human_activity": conversation.get("days_since_last_human_activity"),
             "last_activity_author": conversation.get("last_comment_author"),
             "recent_activity_bot_only": _is_bot_only_activity(conversation),
             "approved_count": conversation.get("approved_count", 0),
             "changes_requested_unaddressed": conversation.get("changes_requested_unaddressed", False),
+            "waiting_on": conversation.get("waiting_on"),
+            "waiting_reason": conversation.get("waiting_reason"),
+            "waiting_days": conversation.get("waiting_days"),
         })
     return summary
 
@@ -171,23 +152,25 @@ def _is_bot_only_activity(conversation: dict[str, Any]) -> bool:
     A lifecycle bot (kubevirt-commenter-bot) commenting on an otherwise silent
     PR is the rotten/stale marker itself, not human activity - fetch-time
     staleness figures may predate the bot-login filter and count it as human.
+    Shares the indexer's bot-login check so the two can never disagree (e.g.
+    on suffixless app logins).
     """
     author = conversation.get("last_comment_author")
     if not author:
         return False
-    return (
-        author.endswith(("[bot]", "-bot"))
-        or author in ("kubevirt-prow", "k8s-ci-robot", "kubevirt-bot")
-    )
+    return is_bot_login(author)
 
 
 def _compute_staleness(vep) -> dict[str, Any]:
-    """Derive a staleness dict, preferring grounded WS3 conversation data.
+    """Derive the days-since-human-activity dict, preferring grounded
+    conversation data.
 
     Looks at `days_since_last_human_activity` across all of a VEP's PRs
     (implementation + enhancement) and takes the minimum (freshest signal).
     Falls back to `vep.activity.days_since_update` when no PR has been
-    conversation-enriched.
+    conversation-enriched. The fixed-threshold is_stale flag is gone: whether
+    N days of silence is alarming is phase- and turn-dependent, which is what
+    the waiting_on facts and the governance model express.
     """
     days: int | None = None
     for pr in list(vep.implementation_prs or []) + list(vep.enhancement_prs or []):
@@ -198,246 +181,139 @@ def _compute_staleness(vep) -> dict[str, Any]:
     if days is None and vep.activity:
         days = vep.activity.days_since_update
 
-    is_stale = days is not None and days > _STALE_DAYS
-    stale_reason = f"No human activity for {days} days" if is_stale else None
-    return {
-        "days_since_human_activity": days,
-        "is_stale": is_stale,
-        "stale_reason": stale_reason,
-    }
+    return {"days_since_human_activity": days}
 
 
 def _reason(kind: str, text: str) -> dict[str, str]:
     return {"kind": kind, "text": text}
 
 
-def _set_vep_attention(vep, attention: dict[str, Any], deterministic: bool = False) -> None:
+def _set_vep_attention(vep, attention: dict[str, Any]) -> None:
     """Validate/coerce an attention dict via VEPAttention and store it on the VEP.
 
     `analysis` stays an untyped dict; this is the single choke point that
     guarantees whatever lands under `analysis["attention"]` matches the
-    VEPAttention contract, whether it came from the LLM or a deterministic path.
+    VEPAttention contract, whether it came from the LLM or was computed.
     """
     if not hasattr(vep, 'analysis') or vep.analysis is None:
         vep.analysis = {}
     validated = VEPAttention.model_validate(attention)
     vep.analysis["attention"] = validated.model_dump(mode="json")
-    if deterministic:
-        vep.analysis["_deterministic_attention"] = True
 
 
-def _prefill_phase_risk_attention(
-    veps: list, phase_risks: list[dict[str, Any]], release_phase: str, phase_detail: dict[str, Any],
-) -> set[str]:
-    """Deterministically set attention for VEPs flagged by check_phase_risks.
-
-    These are unambiguous worst cases (stale AND under-reviewed proposal/impl
-    PRs, or missing impl PRs late in the phase) - no LLM call needed.
-
-    Returns the set of VEP names that were prefilled.
-    """
-    prefilled: set[str] = set()
-    fraction = phase_detail.get("fraction_through_phase")
-
-    for risk in phase_risks:
-        if not risk.get("has_risks"):
-            continue
-        vep_name = risk["vep_name"]
-        vep_id = risk["vep_id"]
-
-        # Skip deterministic prefill for VEPs with merged proposals and low risk
-        if risk.get("proposal_merged"):
-            risk_level = risk.get("risk_level", "medium")
-            if risk_level == "low":
-                log(f"Skipping deterministic prefill for {vep_name}: proposal merged, risk_level=low (early in phase)",
-                    node="analyze_combined")
-                continue
-
-        vep = next((v for v in veps if v.tracking_issue_id == vep_id), None)
-        if vep is None:
-            continue
-
-        phase = risk.get("phase", release_phase)
-        proposal_pr = risk.get("proposal_pr", {})
-        stale_impl_prs = risk.get("stale_impl_prs", [])
-        days_inactive = (proposal_pr.get("days_since_update")
-                         if proposal_pr else
-                         max((p.get("days_since_update", 0) for p in stale_impl_prs), default=0))
-        days_to_deadline = risk.get("days_to_deadline", 0)
-        staleness = {
-            "days_since_human_activity": days_inactive,
-            "is_stale": days_inactive > _STALE_DAYS,
-            "stale_reason": f"No human activity for {days_inactive} days" if days_inactive > _STALE_DAYS else None,
-        }
-
-        if risk.get("proposal_merged"):
-            # No impl PRs yet, but proposal merged - phase-aware watch/needs_attention.
-            late = fraction is not None and fraction >= 0.6
-            level = AttentionLevel.NEEDS_ATTENTION if late else AttentionLevel.WATCH
-            summary = f"No implementation PRs yet ({days_to_deadline}d to deadline)."
-            if fraction is not None:
-                summary = f"No implementation PRs yet; {round(fraction * 100)}% through {phase} phase, {days_to_deadline}d to deadline."
-            _set_vep_attention(vep, {
-                "attention_level": level,
-                "attention_reasons": [
-                    _reason("coverage", "No implementation PRs yet."),
-                    _reason("temporal", f"{days_to_deadline} days to deadline."),
-                ],
-                "health_summary": summary,
-                "suggested_action": "owner to open implementation PRs for the current release" if late else None,
-                "staleness": staleness,
-                "phase": phase,
-            }, deterministic=True)
-            prefilled.add(vep_name)
-            log(f"Phase-aware prefill for {vep_name}: proposal merged, no impl PRs, level={level.value}",
-                node="analyze_combined")
-            continue
-
-        if phase == "design":
-            pr_num = proposal_pr.get("number", "?")
-            review_count = proposal_pr.get("review_count", 0)
-            summary = (f"Proposal PR #{pr_num} stale ({days_inactive}d inactive) with only "
-                       f"{review_count} review(s). EF deadline in {days_to_deadline} days.")
-            reasons = [
-                _reason("review", f"Proposal PR #{pr_num}: only {review_count} review(s)."),
-                _reason("activity", f"Stale for {days_inactive} days."),
-                _reason("temporal", f"EF deadline in {days_to_deadline} days."),
-            ]
-            if proposal_pr.get("changes_requested_unaddressed"):
-                reasons.append(_reason("review", "Changes requested but unaddressed."))
-        else:
-            stale_nums = ", ".join(f"#{p.get('number', '?')}" for p in stale_impl_prs)
-            summary = (f"Implementation PR(s) {stale_nums} stale ({days_inactive}+ days inactive). "
-                       f"CF deadline in {days_to_deadline} days.")
-            reasons = [
-                _reason("activity", f"Impl PR(s) {stale_nums} stale ({days_inactive}+ days)."),
-                _reason("temporal", f"CF deadline in {days_to_deadline} days."),
-            ]
-            if any(p.get("changes_requested_unaddressed") for p in stale_impl_prs):
-                reasons.append(_reason("review", "Changes requested but unaddressed on at least one PR."))
-
-        _set_vep_attention(vep, {
-            "attention_level": AttentionLevel.NEEDS_ATTENTION,
-            "attention_reasons": reasons,
-            "health_summary": summary,
-            "suggested_action": "release team to ping the reviewers for an expedited review",
-            "staleness": staleness,
-            "phase": phase,
-        }, deterministic=True)
-        prefilled.add(vep_name)
-        log(f"Deterministic needs_attention for {vep_name}: stale {phase} phase risk", node="analyze_combined")
-
-    return prefilled
+_LEVEL_STEP = {OK: 0, WATCH: 1, NEEDS_ATTENTION: 2}
+_STEP_LEVEL = {0: OK, 1: WATCH, 2: NEEDS_ATTENTION}
 
 
-def _generic_fallback_attention(
-    vep, release_phase: str, phase_detail: dict[str, Any], boundary: ReleaseBoundary | None,
-) -> dict[str, Any]:
-    """Deterministic best-effort attention when the LLM didn't produce one.
-
-    This is a safety net for batch failures / dropped VEPs / invalid LLM
-    output - the primary reasoning path is the LLM + governance model.
-    """
-    staleness = _compute_staleness(vep)
-    fraction = phase_detail.get("fraction_through_phase")
-    late = fraction is not None and fraction >= 0.6
-
-    if release_phase == "design":
-        has_proposal_pr = bool(vep.enhancement_prs)
-        proposal_merged = any(pr.state == "merged" for pr in vep.enhancement_prs)
-        vep_merged = vep.context.deadline.get("vep_merged", False)
-
-        if vep_merged or proposal_merged:
-            return {
-                "attention_level": AttentionLevel.OK,
-                "attention_reasons": [_reason("coverage", "Proposal PR merged.")],
-                "health_summary": "Proposal PR merged during design phase.",
-                "suggested_action": None,
-                "staleness": staleness,
-                "phase": release_phase,
-            }
-
-        if not has_proposal_pr:
-            level = AttentionLevel.NEEDS_ATTENTION if late else AttentionLevel.WATCH
-            return {
-                "attention_level": level,
-                "attention_reasons": [_reason("coverage", "No proposal PR found.")],
-                "health_summary": "No proposal or implementation PRs found.",
-                "suggested_action": "owner to open a proposal PR before VEP Freeze" if level == AttentionLevel.NEEDS_ATTENTION else None,
-                "staleness": staleness,
-                "phase": release_phase,
-            }
-
-        level = AttentionLevel.NEEDS_ATTENTION if staleness["is_stale"] else AttentionLevel.OK
-        summary = "Proposal PR open and stale." if staleness["is_stale"] else "Proposal PR open with recent activity."
-        return {
-            "attention_level": level,
-            "attention_reasons": [_reason("activity", summary)],
-            "health_summary": summary,
-            "suggested_action": "release team to ping the proposal reviewers" if level == AttentionLevel.NEEDS_ATTENTION else None,
-            "staleness": staleness,
-            "phase": release_phase,
-        }
-
-    # development / stabilization
-    effective_prs = _classify_effective_impl_prs(vep, boundary)
-    if effective_prs:
-        done_states = ("merged", "closed", "unknown")
-        all_done = all(pr.state in done_states for pr in effective_prs)
-        if all_done:
-            return {
-                "attention_level": AttentionLevel.OK,
-                "attention_reasons": [_reason("coverage", "All implementation PRs are merged/closed.")],
-                "health_summary": "All implementation PRs are merged/closed.",
-                "suggested_action": None,
-                "staleness": staleness,
-                "phase": release_phase,
-            }
-        level = AttentionLevel.NEEDS_ATTENTION if staleness["is_stale"] else AttentionLevel.WATCH
-        merged_count = sum(1 for pr in effective_prs if pr.state == "merged")
-        summary = f"{merged_count}/{len(effective_prs)} implementation PRs merged."
-        return {
-            "attention_level": level,
-            "attention_reasons": [_reason("coverage", summary)],
-            "health_summary": summary,
-            "suggested_action": "reviewer to review the open implementation PRs" if level == AttentionLevel.NEEDS_ATTENTION else None,
-            "staleness": staleness,
-            "phase": release_phase,
-        }
-
-    level = AttentionLevel.NEEDS_ATTENTION if late else AttentionLevel.WATCH
+def _phase_facts(indexed_context: dict[str, Any], release_deadlines: dict[str, Any],
+                 now: datetime) -> dict[str, Any]:
+    """The schedule-relative inputs of the deterministic level computation."""
+    cycle_start = indexed_context.get("cycle_start_date")
+    try:
+        cycle_start_date = date.fromisoformat(str(cycle_start)[:10]) if cycle_start else None
+    except (ValueError, TypeError):
+        cycle_start_date = None
+    days_to_cf = None
+    cf_value = release_deadlines.get("code_freeze")
+    if cf_value:
+        try:
+            days_to_cf = (date.fromisoformat(str(cf_value)[:10]) - now.date()).days
+        except (ValueError, TypeError):
+            days_to_cf = None
     return {
-        "attention_level": level,
-        "attention_reasons": [_reason("coverage", "No current-release implementation PRs found.")],
-        "health_summary": "No implementation PRs found for the current release.",
-        "suggested_action": "owner to identify and track the implementation PRs" if level == AttentionLevel.NEEDS_ATTENTION else None,
-        "staleness": staleness,
-        "phase": release_phase,
+        "fraction_through_phase": (indexed_context.get("phase_detail") or {}).get("fraction_through_phase"),
+        "days_to_next_freeze": days_to_next_freeze(release_deadlines, now),
+        "days_to_code_freeze": days_to_cf,
+        "cycle_start_date": cycle_start_date,
     }
 
 
-def _apply_all_merged_shortcut(vep, release_phase: str, boundary: ReleaseBoundary | None) -> None:
+def _apply_level_protocol(vep, update, prev_attention: dict[str, Any] | None,
+                          counters: dict[str, int]) -> None:
+    """Merge one LLM attention update onto the code-computed level.
+
+    The LLM may keep the computed level or move it exactly one step, and a
+    move must carry a reason code; anything wider or uncoded is rejected
+    back to the computed level. Hysteresis: while the computed level is
+    unchanged, a move only takes effect once it repeats across two runs
+    (the previous attempt direction is read from the state cache), so LLM
+    flip-flopping never reaches the board. Fresh facts (a changed computed
+    level) apply immediately. All outcomes are counted.
+    """
+    computed = (vep.analysis or {}).get("attention") or {}
+    det_level = computed.get("computed_level") or computed.get("attention_level")
+    llm_level = update.attention.attention_level.value
+    delta = _LEVEL_STEP.get(llm_level, 0) - _LEVEL_STEP.get(det_level, 0)
+
+    if delta == 0:
+        attention = update.attention.model_dump(mode="json")
+        attention["computed_level"] = det_level
+        attention["comment_source"] = "llm"
+        _set_vep_attention(vep, attention)
+        return
+
+    counters["attempted"] += 1
+    if abs(delta) > 1:
+        counters["clamped"] += 1
+        log(f"{vep.name}: LLM level {llm_level} vs computed {det_level} is more than one step, "
+            f"keeping the computed level", node="analyze_combined", level="WARNING")
+        return
+
+    reason_code = update.attention.level_move_reason
+    if reason_code is None:
+        counters["rejected"] += 1
+        log(f"{vep.name}: LLM moved the level to {llm_level} without a reason code, "
+            f"keeping the computed level", node="analyze_combined", level="WARNING")
+        return
+
+    prev_computed = (prev_attention or {}).get("computed_level")
+    prev_move = (prev_attention or {}).get("level_move") or {}
+    held = (prev_computed == det_level
+            and prev_move.get("direction") != delta)
+    if held:
+        counters["held"] += 1
+        log(f"{vep.name}: LLM move {reason_code} to {llm_level} held by hysteresis "
+            f"(computed level unchanged)", node="analyze_combined")
+        # The attempt is recorded so the same direction next run applies.
+        computed["level_move"] = {"direction": delta, "reason_code": reason_code, "applied": False}
+        _set_vep_attention(vep, computed)
+        return
+
+    counters["applied"] += 1
+    attention = update.attention.model_dump(mode="json")
+    attention["attention_level"] = _STEP_LEVEL[_LEVEL_STEP[det_level] + delta]
+    attention["computed_level"] = det_level
+    attention["level_move"] = {"direction": delta, "reason_code": reason_code, "applied": True}
+    attention["comment_source"] = "llm"
+    _set_vep_attention(vep, attention)
+    log(f"{vep.name}: LLM moved the level {det_level} -> {attention['attention_level']} "
+        f"({reason_code})", node="analyze_combined")
+
+
+def _apply_all_merged_shortcut(vep, release_phase: str, boundary: ReleaseBoundary | None) -> bool:
     """Force attention to "ok" once nothing is left open for the current release.
 
     Mirrors the pre-attention-contract "fully landed" shortcut: regardless of
     what the LLM (or fallback) guessed, a VEP with no open current-release
     implementation PRs is on track. No-op during design phase (impl PRs are
-    irrelevant there) or when there's no attention assessment yet.
+    irrelevant there) or when there's no attention assessment yet. Returns
+    whether the level was reset; a reset replaces any recorded LLM move with
+    a SETTLED one so the move counters stay honest.
     """
     if release_phase == "design":
-        return
+        return False
     if not hasattr(vep, 'analysis') or not vep.analysis or not vep.analysis.get("attention"):
-        return
+        return False
 
     effective_prs = _classify_effective_impl_prs(vep, boundary)
     if not effective_prs:
-        return
+        return False
     if any(pr.state == "open" for pr in effective_prs):
-        return
+        return False
 
     attn = vep.analysis["attention"]
     if attn.get("attention_level") == AttentionLevel.OK.value:
-        return
+        return False
 
     old_level = attn.get("attention_level")
     tracker_closed = vep.compliance.tracker_closed
@@ -453,11 +329,40 @@ def _apply_all_merged_shortcut(vep, release_phase: str, boundary: ReleaseBoundar
         "suggested_action": None,
         "staleness": attn.get("staleness") or _compute_staleness(vep),
         "phase": release_phase,
+        "computed_level": attn.get("computed_level"),
+        "level_move": {"direction": -1, "reason_code": "SETTLED", "applied": True},
     })
     log(f"Landed shortcut for {vep.name}: {old_level} -> ok (all impl PRs merged/closed)", node="analyze_combined")
+    return True
 
 
-def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None) -> dict[str, Any]:
+def _computed_state(vep) -> tuple[str | None, str | None]:
+    """A VEP's computed level and the first fact behind it."""
+    attention = (vep.analysis or {}).get("attention") or {}
+    reasons = attention.get("attention_reasons") or []
+    return attention.get("computed_level"), (reasons[0].get("text") if reasons else None)
+
+
+def _related_line(related: RelatedVEP, computed: tuple[str | None, str | None] | None) -> str:
+    """One line per related VEP: how the two are linked, then the related
+    VEP's own code-computed state this cycle."""
+    facts = [f"on this board, Status {related.status}" if related.on_board
+             else "not on this release's board"]
+    if related.scope:
+        facts.append(f"scope {related.scope}")
+    if related.target_stage and related.target_stage != "unknown":
+        facts.append(f"target {related.target_stage}")
+    facts.append(f"tracker {related.tracker_state}")
+    state = ", ".join(facts)
+    level, reason = computed or (None, None)
+    if level:
+        state += f"; computed level {level}" + (f": {reason}" if reason else "")
+    links = "; ".join(related.evidence[:3])
+    return f'VEP {related.tracking_issue_id} "{related.title[:80]}" ({links}): {state}'
+
+
+def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None,
+                     computed_states: dict[int, tuple[str | None, str | None]] | None = None) -> dict[str, Any]:
     """One VEP's analysis input: the model dump plus derived facts, minus
     data the LLM must not see.
 
@@ -467,13 +372,38 @@ def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None) 
     completeness is not judged there) but replaced with a compact
     impl_pr_summary so the blocked-implementation guard stays applicable.
     Raw tracker comments are stripped too - the filtered owner_statements
-    carry them as quoted facts.
+    carry them as quoted facts. The prior `analysis` (including the
+    previous urgency) is stripped as well: previous levels are change-
+    detection state for the code, never prompt context - feeding them
+    back invites the model to defend its own past verdicts. The
+    compliance context keeps only the facts check_compliance fetches:
+    state caches written before it stopped fetching PR lists still carry
+    them, and PR facts come from the attribution layer alone.
+
+    Related VEPs become one line each; `computed_states` (tracking id ->
+    computed level and its first fact, this cycle) adds the level of every
+    related VEP analyzed this run.
     """
     d = vep.model_dump(mode='json')
+    d.pop("analysis", None)
+    compliance = (d.get("context") or {}).get("compliance")
+    if compliance:
+        d["context"]["compliance"] = {k: v for k, v in compliance.items() if k in COMPLIANCE_FIELDS}
+    d["related_veps"] = [
+        _related_line(related, (computed_states or {}).get(related.tracking_issue_id))
+        for related in vep.related_veps
+    ]
     d["previous_release_work"] = _previous_release_work(vep, boundary)
     if release_phase == "design":
         d.pop("implementation_prs", None)
         d["impl_pr_summary"] = _impl_pr_summary(vep, boundary)
+    attention = (vep.analysis or {}).get("attention") or {}
+    if attention:
+        d["computed_attention"] = {
+            "level": attention.get("computed_level") or attention.get("attention_level"),
+            "reasons": [r.get("text") for r in attention.get("attention_reasons") or []],
+            "next_step": attention.get("suggested_action"),
+        }
     board = d.get("board_fields")
     if isinstance(board, dict):
         board.pop("impl_prs", None)
@@ -489,6 +419,113 @@ def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None) 
     return d
 
 
+_REWRITE_SYSTEM_PROMPT = f"""You rewrite VEP project-board comments that failed validation.
+
+Each item gives a VEP's fact_sheet, its attention level with the reasons behind it, the
+rejected comment and the exact rules it broke. For EVERY item return its tracking_issue_id
+with a new health_summary and suggested_action that fix every violation and still explain
+the attention level.
+
+{COMMENT_RULES}"""
+
+
+def _enforce_comment_contract(veps, computed_attention: dict[int, dict[str, Any]],
+                              fact_sheets: dict[int, dict[str, Any]]) -> None:
+    """Make every VEP's board comment satisfy the contract (services.comment_contract).
+
+    LLM comments are validated in code. The failed ones go back to the LLM
+    once, in one call, with their violations. A comment that still fails -
+    or one whose text came from code (the LLM dropped the VEP, its level
+    move was rejected or held, the landed shortcut reset it) - is replaced
+    by the "(auto)" template built from the computed verdict and the fact
+    sheet. Levels are never touched here.
+    """
+    logins = {vep.tracking_issue_id: person_logins(vep) for vep in veps}
+    llm_written = 0
+    failed: dict[int, list[str]] = {}
+    for vep in veps:
+        attention = vep.analysis["attention"]
+        if attention.get("comment_source") != "llm":
+            continue
+        llm_written += 1
+        comment = render_comment(attention.get("health_summary"), attention.get("suggested_action"))
+        errors = validate_comment(comment, fact_sheets[vep.tracking_issue_id], logins[vep.tracking_issue_id])
+        if errors:
+            failed[vep.tracking_issue_id] = errors
+            log(f"{vep.name}: board comment failed validation ({'; '.join(errors)}): {comment!r}",
+                node="analyze_combined", level="WARNING")
+
+    rewrites = _rewrite_comments(veps, failed, fact_sheets, logins) if failed else {}
+
+    auto = 0
+    for vep in veps:
+        vep_id = vep.tracking_issue_id
+        attention = dict(vep.analysis["attention"])
+        if vep_id in rewrites:
+            attention["health_summary"], attention["suggested_action"] = rewrites[vep_id]
+            attention["comment_source"] = "llm_retry"
+        elif attention.get("comment_source") == "llm" and vep_id not in failed:
+            continue
+        else:
+            attention["health_summary"], attention["suggested_action"] = auto_comment(
+                computed_attention[vep_id], attention, fact_sheets[vep_id])
+            attention["comment_source"] = "auto"
+            auto += 1
+        _set_vep_attention(vep, attention)
+
+    after_rewrite = len(failed) - len(rewrites)
+    log(f"Board comments: {llm_written} written by the LLM, {len(failed)} failed validation, "
+        f"{len(rewrites)} fixed by the rewrite, {auto} (auto) ({after_rewrite} after a failed "
+        f"rewrite, {auto - after_rewrite} without an LLM comment)", node="analyze_combined")
+
+
+def _rewrite_comments(veps, failed: dict[int, list[str]], fact_sheets: dict[int, dict[str, Any]],
+                      logins: dict[int, set[str]]) -> dict[int, tuple[str, str]]:
+    """One batched LLM call rewriting the failed comments. Returns the
+    rewrites that pass validation, as (health_summary, suggested_action)."""
+    items = []
+    for vep in veps:
+        if vep.tracking_issue_id not in failed:
+            continue
+        attention = vep.analysis["attention"]
+        items.append({
+            "tracking_issue_id": vep.tracking_issue_id,
+            "attention_level": attention.get("attention_level"),
+            "attention_reasons": [r.get("text") for r in attention.get("attention_reasons") or []],
+            "fact_sheet": fact_sheets[vep.tracking_issue_id],
+            "rejected_comment": render_comment(attention.get("health_summary"),
+                                               attention.get("suggested_action")),
+            "violations": failed[vep.tracking_issue_id],
+        })
+    context = {"comments": items}
+    user_prompt = f"""Rewrite these {len(items)} board comment(s):
+
+{json.dumps(context, indent=2, default=str)}
+
+Return `comments`: one {{tracking_issue_id, health_summary, suggested_action}} per item."""
+    log(f"Rewriting {len(items)} board comment(s) that failed validation", node="analyze_combined")
+    try:
+        result = invoke_llm_check("analyze_combined", context, _REWRITE_SYSTEM_PROMPT, user_prompt,
+                                  CommentRewriteResponse, use_tools=False)
+    except (RuntimeError, ValueError, TypeError, KeyError) as e:
+        log(f"Board comment rewrite failed: {e}", node="analyze_combined", level="WARNING")
+        return {}
+
+    rewrites = {}
+    for rewrite in result.comments:
+        vep_id = rewrite.tracking_issue_id
+        if vep_id not in failed:
+            continue
+        comment = render_comment(rewrite.health_summary, rewrite.suggested_action)
+        errors = validate_comment(comment, fact_sheets[vep_id], logins[vep_id])
+        if errors:
+            log(f"VEP {vep_id}: rewritten board comment still fails ({'; '.join(errors)}): {comment!r}",
+                node="analyze_combined", level="WARNING")
+            continue
+        rewrites[vep_id] = (rewrite.health_summary, rewrite.suggested_action)
+    return rewrites
+
+
 def analyze_combined_node(state: VEPState) -> Any:
     """Analyze all VEPs using their combined context data.
 
@@ -497,14 +534,26 @@ def analyze_combined_node(state: VEPState) -> Any:
        - vep.context.deadline: days to EF/CF, freeze status, target release
        - vep.context.activity: last updates, recent events, staleness
        - vep.context.compliance: PR status, labels, template completeness
-       - vep.context.exceptions: exception issues, post-freeze activity
-    2. Performs holistic reasoning anchored to docs/governance-model.md:
-       - Post-freeze commits without exception = ALERT
-    3. Updates vep.analysis with combined insights and an attention verdict
+       - vep.context.exceptions: exception issues, post-Enhancement-Freeze activity
+    2. Computes each VEP's attention level in code (services.urgency - the
+       rubric as a function of scope, owner silence, PR turn state and
+       release membership), then asks the LLM to write the verdict around
+       that anchor: it may keep the level or move it one step with a
+       reason code (moves are clamped, coded and counted, with hysteresis
+       against flip-flopping). VEPs the LLM drops keep the computed
+       verdict.
+    3. Performs holistic reasoning anchored to docs/governance-model.md:
+       - Code Freeze window: only approved-vep, critical-bugfix or
+         exception-covered impl PRs may merge (see the code-computed
+         post_freeze fact - never guess the freeze state)
+    4. Updates vep.analysis with combined insights and an attention verdict
        (see services.response_models.VEPAttention) - the agent steers
-       maintainer attention, it does not predict merge probability.
-    4. Generates alerts for issues that need attention
-    5. Determines if sheets need updating
+       maintainer attention, it does not predict merge probability. The
+       board comment is written only from each VEP's fact sheet and checked
+       in code (services.comment_contract): failures get one batched
+       rewrite, then a code template marked "(auto)".
+    5. Generates alerts for issues that need attention
+    6. Determines if sheets need updating
     """
     veps = state.get("veps", [])
     log(f"Analyzing {len(veps)} VEP(s) with combined context", node="analyze_combined")
@@ -544,6 +593,11 @@ def analyze_combined_node(state: VEPState) -> Any:
     release_deadlines = indexed_context.get("release_deadlines", {})
     board_veps = indexed_context.get("board_veps", {})
     phase_detail = indexed_context.get("phase_detail", {})
+    # cycle_start is the earliest schedule row, which picks up unrelated
+    # dates that predate the real cycle: the prompt keeps the freeze dates
+    # only. The cycle position reaches the model through phase_detail, and
+    # the code reads the authoritative cycle_start_date separately.
+    prompt_deadlines = {k: v for k, v in release_deadlines.items() if k != "cycle_start"}
 
     # Release boundary for current vs previous-release PR classification
     # (git ancestry for impl PRs; falls back to the previous Code Freeze when
@@ -557,6 +611,58 @@ def analyze_combined_node(state: VEPState) -> Any:
         )
     else:
         log("Release-aware PR classification disabled: no cycle start date or branch point available", node="analyze_combined", level="WARNING")
+
+    # Compute every VEP's attention level in code before the LLM runs: the
+    # computed verdict is the anchor the LLM may adjust by one level, and
+    # the fallback for VEPs the LLM drops. The previous run's level (from
+    # the code-only memory fetch_veps threads through, or a state-cache
+    # warm start) is captured first - it feeds the hysteresis check in
+    # code, never the prompt.
+    now = datetime.now(UTC)
+    phase_facts = _phase_facts(indexed_context, release_deadlines, now)
+    prev_attention: dict[int, dict[str, Any] | None] = {}
+    computed_attention: dict[int, dict[str, Any]] = {}
+    for vep in veps:
+        prior = (vep.analysis or {}) if hasattr(vep, "analysis") else {}
+        # A final attention from a state-cache warm start is fresher than
+        # the fetch-threaded memory of the cycle before it.
+        prev_attention[vep.tracking_issue_id] = (
+            prior.get("attention") or prior.get("previous_attention"))
+        try:
+            computed = compute_urgency(vep, release_phase, phase_facts, boundary, now)
+        except (ValueError, TypeError, KeyError, AttributeError) as e:
+            # Fail visibly: a dropped computation must not render as a
+            # silent green board row.
+            log(f"Computed urgency failed for {vep.name}: {e}", node="analyze_combined", level="WARNING")
+            computed = {
+                "attention_level": WATCH,
+                "attention_reasons": [_reason("activity", "Computed urgency failed; defaulting to watch.")],
+                "health_summary": "Computed urgency failed.",
+                "suggested_action": "release team to check this VEP by hand",
+                "staleness": {"days_since_human_activity": None},
+                "phase": release_phase,
+            }
+        computed["computed_level"] = computed["attention_level"]
+        _set_vep_attention(vep, computed)
+        computed_attention[vep.tracking_issue_id] = dict(vep.analysis["attention"])
+
+    # The board's PR fields do not depend on the LLM: build the summary rows
+    # first, so each VEP's fact sheet lists exactly the PRs its Proposal PRs
+    # and Impl PRs fields will show - the only PRs its comment may cite.
+    # The verdict columns are refreshed once the comments are final.
+    try:
+        vep_summary_table = build_vep_summary_table(veps, indexed_context)
+    except (RuntimeError, ValueError, TypeError, KeyError) as e:
+        log(f"Failed to build VEP summary table: {e}", node="analyze_combined", level="WARNING")
+        vep_summary_table = []
+    rows_by_vep = {row["vep_number"]: row for row in vep_summary_table}
+    fact_sheets = {vep.tracking_issue_id: build_fact_sheet(vep, rows_by_vep.get(vep.tracking_issue_id), now)
+                   for vep in veps}
+
+    # Second pass of the cross-VEP context: with every computed level in
+    # place, each related VEP's state line can carry it. Captured before the
+    # batches, which replace the attention with the LLM's.
+    computed_states = {vep.tracking_issue_id: _computed_state(vep) for vep in veps}
 
     # Extract phase_risks from VEPs for focused analysis
     phase_risks = []
@@ -573,7 +679,7 @@ def analyze_combined_node(state: VEPState) -> Any:
     # Build phase-specific context summary for prompt
     phase_summary = {
         "release_phase": release_phase,
-        "release_deadlines": release_deadlines,
+        "release_deadlines": prompt_deadlines,
         "board_veps_count": len(board_veps),
         "phase_risks_count": len(phase_risks),
     }
@@ -593,7 +699,7 @@ RELEASE CONTEXT:
 - Temporal position: {json.dumps(phase_detail, default=str)}
   (days_into_phase / days_left_in_phase / fraction_through_phase 0.0-1.0 / next_freeze = the upcoming freeze;
    use these to calibrate attention - the SAME state is healthy early in a phase and alarming late in it)
-- Deadlines: {json.dumps(release_deadlines, default=str)}
+- Deadlines: {json.dumps(prompt_deadlines, default=str)}
 - Board VEPs: {len(board_veps)} VEPs on the project board
 - Phase-specific risks detected: {len(phase_risks)}
 
@@ -603,24 +709,55 @@ GOVERNANCE MODEL (authoritative reference - anchor your reasoning to this):
 INPUT: Each VEP has raw context data from fetch nodes:
 - context.deadline: {{days_until_ef, days_until_cf, ef_passed, cf_passed, vep_merged, target_release}}
 - context.activity: {{last_issue_update, last_pr_update, days_since_update, recent_comments, recent_commits}}
-- context.compliance: {{pr_state, sig_labels, implementation_prs, template sections}}
-- context.exceptions: {{exception_issue_number, exception_issue_state, has_post_ef_commits, has_post_cf_commits}}
+- context.compliance: {{sig_labels, release_labels, other_labels, template sections}}
+- context.exceptions: {{exception_issue_number, exception_issue_state, exception_labels, has_post_ef_commits}}
 - context.phase_risks: {{has_risks, phase, proposal_pr, stale_impl_prs, missing_impl_prs, days_to_deadline, risk_level}}
 - Each VEP carries "previous_release_work": one fact per impl PR that already
   shipped in the previous release (e.g. "kubevirt#424242 shipped in v1.10").
   Read it as landed work, not current-cycle progress.
 - During the design phase each VEP carries "impl_pr_summary" instead of implementation_prs:
-  its current-release impl PRs reduced to {{number, title, state, blocking_labels, staleness}}.
+  its current-release impl PRs reduced to {{number, title, state, is_draft, blocking_labels,
+  waiting_on, waiting_reason, waiting_days, days_since_last_commit,
+  days_since_last_human_activity, last_activity_author, recent_activity_bot_only,
+  approved_count, changes_requested_unaddressed}}.
   Use it ONLY for the blocked-implementation guard (see RELEASE-AWARENESS in the user
   prompt) - never to judge implementation completeness during design.
 - Each PR (enhancement_prs / implementation_prs) carries a "conversation" dict when enriched:
-  reviews, approved_count, changes_requested_count, changes_requested_unaddressed, unaddressed_by,
-  last_comment_author, last_comment_date, days_since_last_human_activity, last_commit_pushed_at.
-  This is GROUND-TRUTH reviewer sentiment - prefer it over guessing from staleness alone.
+  reviews (each reviewer's latest non-COMMENTED review; a CHANGES_REQUESTED stands until that
+  reviewer approves or it is dismissed), approved_count, changes_requested_count,
+  changes_requested_unaddressed, unaddressed_by, is_draft, labels, blocking_labels, has_lgtm,
+  has_approved, approved_vep_labeled_at (when the approved-vep label was last applied),
+  commit_count, waiting_on, waiting_reason, waiting_days,
+  days_since_author_activity, days_since_last_human_activity, last_commit_pushed_at,
+  recent_comments.
+  This is GROUND-TRUTH reviewer sentiment and turn state - prefer it over guessing from
+  staleness alone. waiting_on is whose turn it is, computed in code: "author" (draft, own hold,
+  failing DCO, needs-rebase, or an unaddressed change request), "reviewers"
+  (a push awaits first review or re-review after a change request, or lgtm is missing),
+  "approver" (lgtm present, approve missing), or none with reason "approved" (both lgtm and
+  approved present - merge-ready, a hold label stays a blocking fact). waiting_days counts
+  from when that turn started: the awaiting-review and re-review waits count from the
+  author's first push after the latest maintainer engagement (a rebase does not restart
+  it unless a maintainer engaged after the answering push), or from ready-for-review when
+  no maintainer ever engaged.
+  days_since_author_activity and days_since_last_human_activity measure silence
+  (pushes and human comments count, slash commands and bot comments do not). A lifecycle
+  label in blocking_labels marks dormancy (45+ days stale, 90+ rotten) - a consequence of
+  the wait, not whose turn it is.
 - tracking_issue (when populated) carries the VEP's own stated plan/criteria in its body - use it
   to judge whether delivered work covers what was promised.
 - current_milestone.status / target_stage / promotion_phase are the board's human-set fields.
   "unset" / "unknown" mean the field is empty on the board.
+- Each VEP carries "computed_attention": the attention level computed in code from the
+  measured facts (scope, silence, turn state, phase position), with the facts behind it
+  and its next step. It is the rubric's verdict - the anchor your own attention_level
+  must keep or move by exactly one level (see task 5).
+- Each VEP carries "fact_sheet": the facts its board comment may state (see BOARD COMMENT
+  CONTRACT) - tracker, related_veps (the only other VEPs a comment may name), board_status,
+  scope, target_stage, pending_ask_days, and the PRs the board's PR fields show
+  (proposal_prs, impl_prs), each with number and state; merged
+  ones with merged_on, open ones with turn (author | reviewer | approver | null when fully
+  approved), turn_reason, waiting_days and days_since_maintainer_engagement.
 - Each VEP carries code-computed tracker-scope signals:
   - "scope": out | committed | declared | undeclared ("unset" = not computed). "out" means
     the tracker is closed, the owner declined this release, or the targeted stage already
@@ -637,10 +774,28 @@ INPUT: Each VEP has raw context data from fetch nodes:
     comment @-mentioning them) with its age in days - context only. A ping younger than
     the silence threshold is never an attention reason by itself.
   - "owner_silent" / "owner_silent_band": the ask passed the silence threshold (14 days,
-    or 7 within three weeks of a freeze). A silent owner is at most "watch", with
-    "owner to confirm the current release or drop it" as the next step - only
-    owner_silent_band "needs_attention" (the next freeze is within three weeks) may be
-    needs_attention. Never do this date math yourself; trust the band.
+    or 7 within three weeks of a freeze); a standing change request on an open PR of the
+    VEP, not answered by a later push, counts as the ask too. A silent owner is at most
+    "watch", with "owner to confirm the current release or drop it" as the next step -
+    only owner_silent_band "needs_attention" (the next freeze is within three weeks) may
+    be needs_attention. Never do this date math yourself; trust the band.
+  - "post_freeze": the Code-Freeze merge policy, computed in code (null when not
+    computed). "in_code_freeze" says the Code Freeze window is in effect - from the
+    schedule's Code Freeze to its Code Thaw, when merging rules return to normal (never
+    guesswork). "merge_eligible_impl_prs" lists open impl PRs on a freeze merge route:
+    approved-vep, or a critical bugfix (kind/bug or kind/flake with
+    priority/critical-urgent) - they may merge during the freeze and are awaiting merge,
+    NOT incomplete, NOT stale by freeze standards, and NOT lacking an exception (rebase
+    churn that re-adds lgtm is routine). "merge_blocked_impl_prs" lists open impl PRs
+    without a label route - during the freeze they can merge only via a granted exception
+    (check context.exceptions) or by waiting for the thaw.
+- Each VEP carries "related_veps": one line per other VEP the index links to this one, computed
+  in code - first how they are linked (a GitHub sub-issue link, a tracker or proposal naming
+  the other VEP or linking its proposal, a proposal editing the other VEP's design directory,
+  with the quoted text where there is one), then that VEP's own state this cycle (board
+  Status, scope, target stage, tracker state, and its computed level with the fact behind it).
+  A related VEP's state can matter here: a child cannot land before a stalled parent design.
+  Only the listed links exist - never infer a relation from similar titles.
 
 YOUR ANALYSIS TASKS:
 
@@ -650,57 +805,87 @@ YOUR ANALYSIS TASKS:
    - Note if VEP is merged (safe) vs still pending
 
 2. ACTIVITY ANALYSIS:
-   - Identify stale VEPs (no human activity for >7 days during active development)
+   - Judge dormancy from the turn state: a PR waiting_on reviewers/approver with a large
+     waiting_days and no recent human discussion is stuck, one with recent discussion is alive.
+     Slash commands and bot comments are not human activity.
    - Note unusual patterns (burst of activity, sudden silence)
    - Consider activity relative to deadline proximity
 
 3. COMPLIANCE CHECK:
-   - Flag missing approvals (implementation PR carries no lgtm or approved label)
+   - Flag blocked PRs: draft, do-not-merge holds, failing DCO, needs-rebase, lifecycle labels
+     (conversation.is_draft / blocking_labels, on proposal and implementation PRs alike)
+   - Flag missing approvals: an open PR past the author's turn with neither lgtm nor approved
    - Identify incomplete template sections
    - Note implementation PR status
 
-4. EXCEPTION HANDLING:
-   - Flag post-freeze commits without approved exception
-   - Check exception request status
-   - Validate exception justification if present
+4. CODE FREEZE POLICY (only when post_freeze.in_code_freeze is true):
+   - Treat merge_eligible_impl_prs as awaiting merge - do NOT flag them as incomplete,
+     stale, or exception-lacking while the freeze lasts.
+   - For merge_blocked_impl_prs: check the exception request status (context.exceptions)
+     and flag the PR when no exception covers the work - during the freeze it needs a
+     label route (approved-vep, or kind/bug or kind/flake with priority/critical-urgent)
+     or a granted exception.
+   - Validate exception justification if present.
 
 5. ATTENTION ASSESSMENT (FOR EVERY VEP):
    You MUST generate an `attention` object for EVERY VEP, not just flagged ones.
-   Skip VEPs marked with "_deterministic_attention" in their analysis - those are pre-assessed.
 
-   Signals that mean "needs_attention": no agreement / going nowhere; stale for a while;
-   negative reviewer sentiment; changes requested but unaddressed; no impl PRs late in the
-   implementation phase; delivered work doesn't cover the criteria the VEP promised; policy
-   violations. "watch" = mildly behind, or normal-for-this-point-in-the-phase but worth
-   tracking. "ok" = healthy for where we are in the cycle (see the governance model's phase
+   THE LEVEL IS COMPUTED IN CODE. Each VEP's computed_attention.level is the rubric's
+   verdict from the measured facts. Your attention_level must either KEEP it or move it
+   by EXACTLY ONE level (ok <-> watch <-> needs_attention). Wider or uncoded moves are
+   rejected. A move REQUIRES a level_move_reason, one of:
+   - CONTESTED (+1): an approver or SIG objection stands with no revision addressing it -
+     the direction itself is disputed.
+   - STAGE_GAP (+1): the merged or approved design does not cover the cycle's targeted
+     stage - a new stage needs its own proposal.
+   - IMPL_BLOCKED (+1): the implementation is demonstrably blocked or stalled beyond what
+     the computed facts captured.
+   - UNRESOLVED (+1): an open decision or long-parked state the code cannot see (e.g.
+     parked at a stage for several releases, a hanging question to the team).
+   - PROGRESSING (-1): visible progress or health the computed facts under-weight.
+   - SETTLED (-1): the work is landed or the thread is closed, nothing pending - the
+     computed facts read stale context.
+   Moves are counted and held to a hysteresis check, so move a level only when the code
+   is genuinely wrong. Everything else in the attention object is yours to write, and it
+   must be consistent with the level you return.
+
+   "watch" = mildly behind, or normal-for-this-point-in-the-phase but worth tracking.
+   "ok" = healthy for where we are in the cycle (see the governance model's phase
    playbook).
 
-   a) attention_level: "needs_attention" | "watch" | "ok"
+   a) attention_level: "needs_attention" | "watch" | "ok" - computed_attention.level kept
+      or moved by one step as above.
    b) attention_reasons: list of {{"kind": ..., "text": ...}} - kind is one of
       temporal|review|coverage|compliance|activity|board. Be concrete (PR numbers, day
       counts) - not vague.
-   c) health_summary: ONE sentence, human-readable, suitable for a project-board comment.
-      Never include a person's name or @handle in it - refer to roles (owner, reviewer,
-      release team), like in suggested_action. The owner_statements quotes carry logins,
-      but the board comment must not repeat them.
+   c) health_summary: ONE sentence of fact from the fact_sheet, human-readable, the first
+      half of the board comment (see BOARD COMMENT CONTRACT below). Never include a person's
+      name or @handle in it - refer to roles (owner, reviewer, release team), like in
+      suggested_action. The owner_statements quotes carry logins, but the board comment
+      must not repeat them. When a related VEP's state affects this
+      VEP (e.g. its parent's design is stalled or contested, or a dependency is out of
+      scope), say so and name it as "VEP <number>".
    d) compliance_flags: list of strings for obvious policy violations (may be empty - a
       later workstream fills this in more thoroughly).
    e) suggested_action: the ONE most important next step as "<role> to <action>", where <role>
       is exactly one of: author, reviewer, approver, owner, release team - never a name or
       @handle. Examples: "reviewer to re-review the proposal PR after the latest push",
       "owner to confirm {current_release} or drop it". The board shows it as
-      "Next: <role> to <action>." Null only when nobody needs to act.
-   f) staleness: {{"days_since_human_activity": int|null, "is_stale": bool, "stale_reason": str|null}} -
-      derive days_since_human_activity from the freshest PR `conversation.days_since_last_human_activity`
-      (fall back to context.activity.days_since_update if no conversation data). is_stale = true if
-      that exceeds ~7 days during active phases.
+      "Next: <role> to <action>." Always set - when the VEP is healthy, name the step that
+      keeps it moving (e.g. the open PR's turn in the fact_sheet).
+   f) staleness: {{"days_since_human_activity": int|null}} - derive it from the freshest PR
+      `conversation.days_since_last_human_activity` (fall back to
+      context.activity.days_since_update if no conversation data).
    g) phase: echo the current release phase string.
+   h) level_move_reason: the reason code above, set exactly when your attention_level
+      differs from computed_attention.level.
 
    This `attention` object becomes this VEP's entry in the top-level `analyses` list (see task 6).
 
+{COMMENT_RULES}
+
 6. OUTPUT FOR EACH VEP:
-   Add ONE entry to the top-level `analyses` list per VEP (skip VEPs with
-   "_deterministic_attention" set - those are pre-assessed and must NOT be included):
+   Add ONE entry to the top-level `analyses` list per VEP:
    - tracking_issue_id: the VEP's tracking_issue_id (GitHub issue number)
    - attention: the object built in task 5
    Do NOT echo back the full VEP object - only tracking_issue_id + attention.
@@ -723,7 +908,7 @@ IMPORTANT: Generate alerts in the `alerts` field for issues needing attention. E
   * "deadline_violation" - freeze deadlines missed/approaching
   * "activity_issue" - stale/inactive VEPs
   * "compliance_issue" - missing labels, approvals, docs
-  * "exception_required" - needs exception for post-freeze work
+  * "exception_required" - Code-Freeze-blocked impl PR needs a merge route or an exception
   * "general_risk" - cross-domain or urgent blockers
 - severity: "low", "medium", "high", "critical"
 - vep_id: the tracking_issue_id (GitHub issue number, e.g. 181)
@@ -738,14 +923,9 @@ and issue category - consolidate related issues into a single alert."""
     # Log phase risks summary
     log(f"Phase risks count: {len(phase_risks)}, VEPs count: {len(veps)}", node="analyze_combined")
 
-    # Pre-fill deterministic attention for stale VEPs detected by check_phase_risks.
-    # These are worst-case: stale (>7d) AND under-reviewed - no LLM needed.
-    prefilled_vep_names = _prefill_phase_risk_attention(veps, phase_risks, release_phase, phase_detail)
-    if prefilled_vep_names:
-        log(f"Pre-filled {len(prefilled_vep_names)} stale VEP(s) with deterministic attention: {', '.join(sorted(prefilled_vep_names))}", node="analyze_combined")
-
     # Process VEPs in batches to avoid LLM output token limits
     BATCH_SIZE = 7
+    move_counters = {"attempted": 0, "applied": 0, "held": 0, "rejected": 0, "clamped": 0}
     all_updated_veps = []
     all_alerts = []
     all_insights = []
@@ -763,7 +943,9 @@ and issue category - consolidate related issues into a single alert."""
 
         release_schedule = state.get("release_schedule")
         veps_data = [
-            _vep_llm_payload(vep, release_phase, boundary) for vep in batch_veps
+            {**_vep_llm_payload(vep, release_phase, boundary, computed_states),
+             "fact_sheet": fact_sheets[vep.tracking_issue_id]}
+            for vep in batch_veps
         ]
 
         batch_context = {
@@ -789,19 +971,19 @@ For EACH VEP:
 1. Review all context fields (deadline, activity, compliance, exceptions, phase_risks) and
    each PR's `conversation` dict.
 
-For EVERY VEP (skip any with "_deterministic_attention" in analysis):
-2. Decide attention_level (needs_attention/watch/ok) per the governance model's scope table
-   and phase playbook - judge against fraction_through_phase / days_left_in_phase, not a
-   fixed rule.
+For EVERY VEP:
+2. Decide attention_level (needs_attention/watch/ok): keep computed_attention.level, or
+   move it exactly one level with a level_move_reason (see task 5 in the system prompt).
 3. List concrete attention_reasons (PR numbers, day counts, unaddressed change requests).
-4. Write a one-sentence health_summary suitable for a board comment.
+4. Write a one-sentence health_summary from the fact_sheet only (BOARD COMMENT CONTRACT),
+   naming a related VEP as "VEP <number>" when its state (related_veps) affects this one.
 5. Note any obvious compliance_flags (policy checklist violations).
-6. Give one suggested_action as "<role> to <action>" (role: author, reviewer, approver,
-   owner, release team), or null when nobody needs to act.
+6. Always give one suggested_action as "<role> to <action>" (role: author, reviewer,
+   approver, owner, release team).
 7. Populate staleness from PR conversation data (fallback: context.activity.days_since_update).
 8. Add ONE entry to `analyses`: {{"tracking_issue_id": <this VEP's tracking_issue_id>,
    "attention": {{attention_level, attention_reasons, health_summary, compliance_flags,
-   suggested_action, staleness, phase}}}}.
+   suggested_action, staleness, phase, level_move_reason}}}}.
 
 RELEASE-AWARENESS: an impl PR that shipped in the previous release is NOT current-release
 progress. Membership follows git ancestry, not dates: a PR merged to main at or before the
@@ -821,11 +1003,11 @@ merged/approved. That shortcut is VOID whenever either guard fails:
     cover the new stage: if no open or merged proposal defines the new stage's
     requirements, flag the gap.
 (b) BLOCKED IMPL: the targeted stage's implementation is demonstrably blocked - an open
-    current-release impl PR with blocking labels (do-not-merge/*, lifecycle/rotten,
-    needs-rebase) in impl_pr_summary, or stalled (no commits for a month+, no approvals,
-    bot-only activity). Bot accounts are NOT human activity: a recent comment by a
-    lifecycle bot (e.g. kubevirt-commenter-bot applying lifecycle/rotten) on an otherwise
-    silent PR is itself a blocker signal, not freshness.
+    current-release impl PR that is a draft or carries blocking labels (do-not-merge/*,
+    needs-rebase, failing DCO, lifecycle/*) in impl_pr_summary, or stalled (no commits for
+    a month+, no approvals, bot-only activity). Bot accounts are NOT human activity: a
+    recent comment by a lifecycle bot (e.g. kubevirt-commenter-bot applying
+    lifecycle/rotten) on an otherwise silent PR is itself a blocker signal, not freshness.
 During design phase, do NOT judge implementation completeness and do NOT expect impl PRs
 to exist - but impl PR blockers still count via guard (b). Each VEP's impl_pr_summary
 lists its current-release impl PRs exactly for that guard; full implementation_prs are
@@ -840,9 +1022,8 @@ landed - such a VEP is at least "watch".
 For ALL VEPs:
 9. Generate alerts for issues needing attention.
 
-Return `analyses` (one entry per VEP with tracking_issue_id + attention object, omitting
-VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and
-`sheets_need_update`. Do NOT echo back full VEP objects."""
+Return `analyses` (one entry per VEP with tracking_issue_id + attention object),
+`general_insights`, `alerts`, and `sheets_need_update`. Do NOT echo back full VEP objects."""
 
         try:
             # ANALYZE_USE_TOOLS=False (default) makes this a direct structured-
@@ -854,6 +1035,9 @@ VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and
 
             # Merge the LLM's lean attention updates onto the ORIGINAL VEP objects
             # (matched by tracking_issue_id) - the LLM no longer echoes full VEPInfo.
+            # Each update passes the one-level protocol: the computed level is
+            # kept, or moved one step with a reason code (clamped, counted,
+            # hysteresis-checked).
             originals_by_id = {vep.tracking_issue_id: vep for vep in batch_veps}
             merged_count = 0
             for update in result.analyses:
@@ -862,13 +1046,13 @@ VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and
                     log(f"Batch {batch_num}: LLM returned attention for unknown tracking_issue_id {update.tracking_issue_id}",
                         node="analyze_combined", level="WARNING")
                     continue
-                orig_analysis = original.analysis if hasattr(original, 'analysis') and original.analysis else {}
-                if orig_analysis.get("_deterministic_attention"):
-                    # Deterministic prefill wins - don't let the LLM overwrite it.
-                    continue
-                original.analysis = orig_analysis or {}
-                original.analysis["attention"] = update.attention.model_dump(mode="json")
-                merged_count += 1
+                try:
+                    _apply_level_protocol(original, update,
+                                          prev_attention.get(original.tracking_issue_id), move_counters)
+                    merged_count += 1
+                except (ValueError, TypeError, ValidationError) as e:
+                    log(f"Batch {batch_num}: level protocol failed for {original.name}: {e}",
+                        node="analyze_combined", level="WARNING")
 
             all_updated_veps.extend(batch_veps)
             all_alerts.extend(result.alerts)
@@ -884,32 +1068,35 @@ VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and
 
     updated_veps = all_updated_veps
 
-    # Generate fallback attention for VEPs that LLM genuinely dropped or failed.
-    # This should be rare - LLM generates attention for all VEPs, and stale
-    # VEPs get deterministic attention pre-filled.
-    fallback_count = 0
-    for vep in updated_veps:
-        if not hasattr(vep, 'analysis') or not vep.analysis or not vep.analysis.get("attention"):
-            if not hasattr(vep, 'analysis') or vep.analysis is None:
-                vep.analysis = {}
-            fallback_count += 1
-            try:
-                attention = _generic_fallback_attention(vep, release_phase, phase_detail, boundary)
-                _set_vep_attention(vep, attention)
-                log(f"Generated fallback attention for {vep.name}: {vep.analysis['attention']['attention_level']}", node="analyze_combined", level="DEBUG")
-            except (ValueError, TypeError, ValidationError) as e:
-                log(f"Fallback attention failed for {vep.name}: {e}", node="analyze_combined", level="WARNING")
-
+    # VEPs the LLM dropped or failed on keep the computed attention that was
+    # stored before the batches ran - the deterministic verdict is the
+    # fallback. Count them so a silent regression is visible in the logs.
+    fallback_count = sum(
+        1 for vep in updated_veps
+        if not (hasattr(vep, 'analysis') and vep.analysis and vep.analysis.get("attention")))
     if fallback_count > 0:
-        log(f"Fallback attention generated for {fallback_count} VEP(s) (LLM did not produce attention for these)", node="analyze_combined", level="WARNING")
+        log(f"{fallback_count} VEP(s) kept the computed attention (LLM did not return one for these)",
+            node="analyze_combined", level="WARNING")
+
+    if any(move_counters.values()):
+        log(f"LLM level moves: {move_counters['attempted']} attempted "
+            f"({move_counters['applied']} applied, {move_counters['held']} held by hysteresis, "
+            f"{move_counters['rejected']} rejected without a reason code, "
+            f"{move_counters['clamped']} clamped to one step)", node="analyze_combined")
 
     # Force "ok" once nothing is left open for the current release - regardless
-    # of what the LLM/fallback guessed.
+    # of what the LLM/fallback guessed. A reset counts as an applied SETTLED
+    # move so the counters report every level change.
     for vep in updated_veps:
         try:
-            _apply_all_merged_shortcut(vep, release_phase, boundary)
+            if _apply_all_merged_shortcut(vep, release_phase, boundary):
+                move_counters["attempted"] += 1
+                move_counters["applied"] += 1
         except (ValueError, TypeError, ValidationError) as e:
             log(f"Landed shortcut failed for {vep.name}: {e}", node="analyze_combined", level="WARNING")
+
+    # Every board comment passes the contract, after the level is final.
+    _enforce_comment_contract(updated_veps, computed_attention, fact_sheets)
 
     # Determine sheets update need
     skip_monitoring = state.get("skip_monitoring", False)
@@ -927,55 +1114,46 @@ VEPs with "_deterministic_attention" set), `general_insights`, `alerts`, and
         log(f"Analysis generated {len(all_alerts)} alert(s)", node="analyze_combined")
     if all_insights:
         log(f"Generated {len(all_insights)} general insight(s)", node="analyze_combined")
-    vep_summary_table = []
+    # The rows were built before the LLM ran (their PR fields feed the fact
+    # sheets); their verdict columns now take the final levels and comments.
+    veps_by_id = {vep.tracking_issue_id: vep for vep in updated_veps}
+    for row in vep_summary_table:
+        if row["vep_number"] in veps_by_id:
+            row.update(row_verdict(veps_by_id[row["vep_number"]]))
     if attention_count > 0:
         log(f"Attention assessments: {attention_count} VEP(s)", node="analyze_combined")
 
-        # Log VEPs needing attention and stale VEPs
+        # Log VEPs needing attention
         needs_attention_veps = []
-        stale_veps = []
         for vep in updated_veps:
             if hasattr(vep, 'analysis') and vep.analysis and vep.analysis.get("attention"):
                 attn = vep.analysis["attention"]
                 level = attn.get("attention_level")
-                staleness = attn.get("staleness") or {}
-                is_stale = staleness.get("is_stale", False)
-                days_inactive = staleness.get("days_since_human_activity") or 0
 
                 if level == AttentionLevel.NEEDS_ATTENTION.value:
                     needs_attention_veps.append(f"{vep.name} ({level})")
 
-                if is_stale:
-                    stale_veps.append(f"{vep.name} ({days_inactive}d inactive)")
-
         if needs_attention_veps:
             log(f"VEPs needing attention: {', '.join(needs_attention_veps)}", node="analyze_combined", level="WARNING")
 
-        if stale_veps:
-            log(f"Stale VEPs (no recent human activity): {', '.join(stale_veps)}", node="analyze_combined", level="WARNING")
+        # Log the VEP summary table for visibility. It is also stored in
+        # state so downstream nodes (send_slack, send_email) reuse it.
+        if vep_summary_table:
+            log("=" * 80, node="analyze_combined")
+            log("VEP SUMMARY TABLE (Post-Analysis)", node="analyze_combined")
+            log("=" * 80, node="analyze_combined")
 
-        # Build and log VEP summary table for visibility
-        # Also stored in state so downstream nodes (send_slack, send_email) reuse it
-        try:
-            vep_summary_table = build_vep_summary_table(updated_veps, indexed_context)
-            if vep_summary_table:
-                log("=" * 80, node="analyze_combined")
-                log("VEP SUMMARY TABLE (Post-Analysis)", node="analyze_combined")
-                log("=" * 80, node="analyze_combined")
+            table_text = build_markdown_table(vep_summary_table)
+            for line in table_text.split("\n"):
+                log(line, node="analyze_combined")
 
-                table_text = build_markdown_table(vep_summary_table)
-                for line in table_text.split("\n"):
-                    log(line, node="analyze_combined")
+            log("=" * 80, node="analyze_combined")
 
-                log("=" * 80, node="analyze_combined")
-
-                # Log attention-level summary
-                red_count = sum(1 for row in vep_summary_table if row["urgency"] == "RED")
-                yellow_count = sum(1 for row in vep_summary_table if row["urgency"] == "YELLOW")
-                green_count = sum(1 for row in vep_summary_table if row["urgency"] == "GREEN")
-                log(f"Summary: {red_count} NEEDS ATTENTION (RED), {yellow_count} WATCH (YELLOW), {green_count} OK (GREEN)", node="analyze_combined")
-        except (RuntimeError, ValueError, TypeError, KeyError) as e:
-            log(f"Failed to build VEP summary table: {e}", node="analyze_combined", level="WARNING")
+            # Log attention-level summary
+            red_count = sum(1 for row in vep_summary_table if row["urgency"] == "RED")
+            yellow_count = sum(1 for row in vep_summary_table if row["urgency"] == "YELLOW")
+            green_count = sum(1 for row in vep_summary_table if row["urgency"] == "GREEN")
+            log(f"Summary: {red_count} NEEDS ATTENTION (RED), {yellow_count} WATCH (YELLOW), {green_count} OK (GREEN)", node="analyze_combined")
 
     log(f"Sheets update needed: {sheets_need_update}", node="analyze_combined")
 

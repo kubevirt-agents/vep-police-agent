@@ -9,6 +9,19 @@ the tracker body, plus the pending-ask (ping) detection on the tracker
 comments. Owner intent for a release often lives only in those comments, and
 the audit showed treating every board item as committed work produces false
 alarms.
+
+Also computes the Code-Freeze merge policy in code: during the freeze
+window (Code Freeze to the schedule's Code Thaw) only impl PRs on a merge
+route may merge - approved-vep or a critical bugfix - so the window
+(schedule phase math) and each open impl PR's route (labels) are facts the
+analysis reads instead of guessing.
+
+Also relates VEPs to each other in code (services.related_veps): a child
+waiting on a stalled parent, or a design shared across trackers, is only
+visible across VEPs.
+
+Finally turns mismatches between those facts and the human-owned board
+fields into the digest's board hygiene lines (services.board_hygiene).
 """
 
 import re
@@ -22,22 +35,32 @@ from config.config import (
     ENHANCEMENTS_APPROVER_LOGINS,
     KNOWN_SIGS,
 )
-from nodes.analyze_combined import classify_prs_by_release
 from services.attribution import (
-    resolve_impl_pr_ownership,
+    extract_tracking_issue,
+    known_tracker_numbers,
+    resolve_index_ownership,
     resolve_proposal_pr_ownership,
 )
-from services.indexer import _is_bot_login, _parse_iso_datetime, create_indexed_context
-from services.release_membership import ReleaseBoundary, release_boundary
+from services.board_hygiene import board_hygiene_digest
+from services.indexer import _parse_iso_datetime, create_indexed_context, is_bot_login
+from services.related_veps import build_relations
+from services.release_membership import (
+    ReleaseBoundary,
+    classify_prs_by_release,
+    release_boundary,
+)
+from services.urgency import days_to_next_freeze as _days_to_next_freeze
 from services.utils import log
 from state import (
     PRInfo,
+    RelatedVEP,
     VEPActivity,
     VEPComment,
     VEPCompliance,
     VEPInfo,
     VEPMilestone,
     VEPPing,
+    VEPPostFreeze,
     VEPState,
 )
 
@@ -109,6 +132,9 @@ _STAGE_ORDER = {"Alpha": 1, "Beta": 2, "Stable": 3}
 _STAGE_ALIASES = {"ga": "Stable"}
 
 _MENTION_RE = re.compile(r"@([A-Za-z0-9][A-Za-z0-9-]*)")
+# The unnumbered tracker title form ("VEP: <idea>", "VEP - <idea>"):
+# off-template trackers (#309, #457) name no number and carry no label.
+_UNNUMBERED_VEP_TITLE = re.compile(r"VEP\s*[-:]", re.IGNORECASE)
 
 # An ask referring to the release in force without naming its version.
 _GENERIC_RELEASE_RE = re.compile(r"\b(?:this|current|upcoming)\s+(?:release|cycle)\b",
@@ -194,7 +220,7 @@ def _filter_human_comments(raw_comments: list[dict[str, Any]] | None) -> list[VE
         if not isinstance(raw, dict):
             continue
         author = raw.get("author")
-        if not author or _is_bot_login(author):
+        if not author or is_bot_login(author):
             continue
         body = raw.get("body") or ""
         if _is_slash_only(body):
@@ -527,26 +553,6 @@ def _compute_scope(
                           "names this release")
 
 
-def _days_to_next_freeze(release_deadlines: dict[str, Any] | None, now: datetime) -> int | None:
-    """Days until the nearest future freeze (VEP or Code), None unknown."""
-    if not release_deadlines:
-        return None
-    freezes: list[date] = []
-    for key in ("enhancement_freeze", "code_freeze"):
-        value = release_deadlines.get(key)
-        if not value:
-            continue
-        try:
-            freeze_date = date.fromisoformat(str(value)[:10])
-        except ValueError:
-            continue
-        if freeze_date >= now.date():
-            freezes.append(freeze_date)
-    if not freezes:
-        return None
-    return (min(freezes) - now.date()).days
-
-
 def _owner_silence_threshold(release_deadlines: dict[str, Any] | None, now: datetime) -> int:
     """Days of unanswered ask that mark an owner silent: 14 normally, 7 when
     within three weeks of a freeze."""
@@ -567,7 +573,7 @@ def _owner_silent(
 
 
 def _owner_silent_band(
-    pending_ping: VEPPing | None,
+    silent: bool,
     release_deadlines: dict[str, Any] | None,
     now: datetime,
 ) -> Literal["watch", "needs_attention"] | None:
@@ -575,13 +581,102 @@ def _owner_silent_band(
 
     "watch" normally; "needs_attention" only once the next freeze is within
     three weeks (the release team's RED window for a silent owner). None
-    when the owner is not silent - a pending ask younger than the silence
-    threshold is context, never an attention reason by itself.
+    when the owner is not silent.
     """
-    if not _owner_silent(pending_ping, release_deadlines, now):
+    if not silent:
         return None
     days = _days_to_next_freeze(release_deadlines, now)
     return "needs_attention" if days is not None and days <= 21 else "watch"
+
+
+def _owner_silent_via_change_request(
+    vep: VEPInfo,
+    release_deadlines: dict[str, Any] | None,
+    now: datetime,
+) -> bool:
+    """A standing change request on an open PR of the VEP is also a pending
+    ask to the owner. The PR-state derivation already treats a push after
+    the request as the answer, so only the silence threshold decides here."""
+    threshold = _owner_silence_threshold(release_deadlines, now)
+    for prs in (vep.implementation_prs, vep.enhancement_prs):
+        for pr in prs:
+            if (pr.state or "").lower() != "open":
+                continue
+            conversation = pr.conversation or {}
+            if (conversation.get("waiting_reason") == "unaddressed change request"
+                    and (conversation.get("waiting_days") or 0) >= threshold):
+                return True
+    return False
+
+
+def _in_code_freeze(release_deadlines: dict[str, Any] | None, now: datetime) -> bool:
+    """True inside the Code Freeze window [Code Freeze, Code Thaw).
+
+    The schedule's Code Thaw row ends the freeze ("merging rules back to
+    normal"). A missing or unparsable thaw date leaves the window's end
+    unknown - the conservative reading keeps the policy out of effect
+    instead of extending the freeze on a guess, and the raw schedule dates
+    still reach the analysis, so a real freeze is not invisible."""
+    deadlines = release_deadlines or {}
+    cf_value = deadlines.get("code_freeze")
+    thaw_value = deadlines.get("code_thaw")
+    if not cf_value or not thaw_value:
+        return False
+    try:
+        cf_date = date.fromisoformat(str(cf_value)[:10])
+        thaw_date = date.fromisoformat(str(thaw_value)[:10])
+    except ValueError:
+        return False
+    return cf_date <= now.date() < thaw_date
+
+
+# The freeze merge routes besides approved-vep: a critical bugfix, per the
+# schedule's freeze rule (kind/bug or kind/flake together with
+# priority/critical-urgent).
+_BUGFIX_KIND_LABELS = ("kind/bug", "kind/flake")
+_CRITICAL_PRIORITY_LABEL = "priority/critical-urgent"
+
+
+def _freeze_merge_eligible(labels: list[str]) -> bool:
+    """True when a PR may merge during the Code Freeze window: it
+    implements an approved VEP (approved-vep) or is a critical bugfix."""
+    label_set = set(labels)
+    if "approved-vep" in label_set:
+        return True
+    return (_CRITICAL_PRIORITY_LABEL in label_set
+            and any(kind in label_set for kind in _BUGFIX_KIND_LABELS))
+
+
+def _apply_post_freeze_policy(
+    vep: VEPInfo,
+    release_deadlines: dict[str, Any] | None,
+    now: datetime | None = None,
+) -> None:
+    """Compute the Code-Freeze merge policy for a VEP's impl PRs.
+
+    kubevirt's freeze is selective and bounded (Code Freeze to Code Thaw):
+    during it only impl PRs on a merge route may merge, so an open impl PR
+    on a route is awaiting merge - never incomplete, stale by freeze
+    standards, or lacking an exception. The window comes from the schedule
+    and the route from the PR labels, both code-computed so the analysis
+    cannot guess them. Exception grants are not computable from labels, so
+    a route-less PR lands in merge_blocked and the exception check stays
+    with the analysis. Only open PRs classify - a merged PR is done either
+    way.
+    """
+    now = now or datetime.now(UTC)
+    in_code_freeze = _in_code_freeze(release_deadlines, now)
+    eligible: list[int] = []
+    blocked: list[int] = []
+    if in_code_freeze:
+        for pr in vep.implementation_prs or []:
+            if (pr.state or "").lower() != "open":
+                continue
+            target = eligible if _freeze_merge_eligible(pr.labels or []) else blocked
+            target.append(pr.number)
+    vep.post_freeze = VEPPostFreeze(
+        in_code_freeze=in_code_freeze, merge_eligible_impl_prs=eligible,
+        merge_blocked_impl_prs=blocked)
 
 
 def _owner_logins(vep: VEPInfo) -> set[str]:
@@ -626,8 +721,112 @@ def _apply_tracker_scope_signals(
     vep.scope, vep.scope_evidence = _compute_scope(
         vep, owner_logins, askers, current_release, boundary, open_proposal_count)
     vep.pending_ping = _detect_pending_ping(vep.owner_statements, owner_logins, askers, now)
-    vep.owner_silent = _owner_silent(vep.pending_ping, release_deadlines, now)
-    vep.owner_silent_band = _owner_silent_band(vep.pending_ping, release_deadlines, now)
+    vep.owner_silent = (
+        _owner_silent(vep.pending_ping, release_deadlines, now)
+        or _owner_silent_via_change_request(vep, release_deadlines, now)
+    )
+    vep.owner_silent_band = _owner_silent_band(vep.owner_silent, release_deadlines, now)
+
+
+def _attach_related_veps(
+    discovered_veps: list[VEPInfo],
+    board_veps: dict[Any, dict[str, Any]],
+    issues_by_number: dict[int, dict[str, Any]],
+    enhancements_prs: list[dict[str, Any]],
+    known_issue_numbers: set[int],
+) -> None:
+    """Set each VEP's related VEPs, with a snapshot of their own facts.
+
+    Runs after the scope signals, which the snapshot carries, and before the
+    --veps filter, so a related VEP left out of a subset still has a state
+    line. Proposal ownership is resolved over every tracker here, not only
+    this board's, so an off-board VEP's proposal still identifies it - except
+    Removed from Milestone / Complete board items, which are skipped exactly
+    as the summary's ownership path skips them, so an evidence line cannot
+    credit a proposal to a VEP the summary table does not. Only VEP trackers
+    can be related - board items, and off-board issues that carry the
+    tracker label or whose title names its own number or is the unnumbered
+    "VEP: <name>" form - so a discussion issue or another VEP's work item
+    is never shown as one.
+    """
+    board_by_id: dict[int, dict[str, Any]] = {}
+    for key, item in board_veps.items():
+        try:
+            board_by_id[int(key)] = item or {}
+        except (TypeError, ValueError):
+            continue
+    trackers: dict[int, dict[str, Any]] = {}
+    for number in known_issue_numbers:
+        issue = issues_by_number.get(number) or {}
+        board_item = board_by_id.get(number)
+        title = (board_item or {}).get("title") or issue.get("title") or ""
+        named = extract_tracking_issue(title, "")
+        if board_item is None and not (
+            "kind/tracker" in (issue.get("labels") or [])
+            or named == number
+            or (named is None and _UNNUMBERED_VEP_TITLE.match(title))
+        ):
+            continue
+        trackers[number] = {
+            "title": title,
+            "body": (board_item or {}).get("body") or issue.get("body") or "",
+            "parent": issue.get("parent"),
+        }
+
+    proposals = [pr for pr in enhancements_prs if isinstance(pr, dict) and pr.get("number")]
+    ownership = resolve_proposal_pr_ownership(
+        {number: tracker["body"] for number, tracker in trackers.items()
+         if ((board_by_id.get(number) or {}).get("fields") or {}).get("Status")
+         not in ("Removed from Milestone", "Complete")},
+        {pr["number"]: pr.get("vep_issue_number") for pr in proposals},
+        known_issues=known_issue_numbers,
+        pr_candidates={pr["number"]: pr["vep_issue_candidates"]
+                       for pr in proposals if pr.get("vep_issue_candidates")},
+    )
+    owners = {pr_num: owner for pr_num, (owner, _conflict) in ownership.items() if owner is not None}
+    relations = build_relations(trackers, proposals, owners)
+
+    discovered_by_id = {vep.tracking_issue_id: vep for vep in discovered_veps}
+    for vep in discovered_veps:
+        related = []
+        for other_id, evidence in sorted(relations.get(vep.tracking_issue_id, {}).items()):
+            other = discovered_by_id.get(other_id)
+            board_item = board_by_id.get(other_id)
+            state = (issues_by_number.get(other_id) or {}).get("state") or (board_item or {}).get("state")
+            related.append(RelatedVEP(
+                tracking_issue_id=other_id,
+                title=trackers[other_id]["title"],
+                evidence=evidence,
+                on_board=board_item is not None,
+                tracker_state=(state or "open").lower(),
+                status=((board_item.get("fields") or {}).get("Status") or "unset")
+                if board_item is not None else None,
+                scope=other.scope if other else None,
+                target_stage=other.resolved_target_stage if other else None,
+            ))
+        vep.related_veps = related
+
+
+def _carry_previous_attention(existing_veps: list, discovered_veps: list) -> None:
+    """Thread the previous cycle's computed level and LLM move onto the
+    rebuilt VEPs as code-only memory.
+
+    The analysis reads it for the move-hysteresis check (a move sticks
+    only when it repeats on an unchanged computed level), and the payload
+    builder strips the whole analysis dict, so it never reaches the LLM.
+    """
+    prior_by_id: dict[int, dict[str, Any]] = {}
+    for vep in existing_veps:
+        attention = (getattr(vep, "analysis", None) or {}).get("attention") or {}
+        if attention.get("computed_level") or attention.get("level_move"):
+            prior_by_id[vep.tracking_issue_id] = {
+                "computed_level": attention.get("computed_level"),
+                "level_move": attention.get("level_move"),
+            }
+    for vep_info in discovered_veps:
+        previous = prior_by_id.get(vep_info.tracking_issue_id)
+        if previous:
+            vep_info.analysis = {"previous_attention": previous}
 
 
 def _filter_veps(discovered_veps: list, vep_filter: list[str]) -> list:
@@ -912,68 +1111,21 @@ def fetch_veps_node(state: VEPState) -> Any:
     log(f"Indexed context loaded: {len(board_veps)} board VEPs, {len(issues_by_number)} issues, {len(vep_files_by_number)} VEP files, {len(kubevirt_prs_by_number)} kubevirt PRs", node="fetch_veps")
 
     # ---- Precompute PR ownership (one PR -> one VEP) ----
-    # Tracker bodies come from the board query (the reliable transport, same
-    # content as the issue) with the issue index as fallback. Board keys may
-    # be int (in-memory) or str (after a JSON cache round-trip), so look up
-    # both, as the other board readers do. Removed / Complete items are
-    # skipped below, exactly as _create_vep_from_board_item skips them, so a
-    # PR listed by both a removed and a live tracker is not ambiguous.
-    issue_bodies_by_id: dict[int, str] = {}
-    for issue_number_key in board_veps:
-        try:
-            tracker_id = int(issue_number_key)
-        except (TypeError, ValueError):
-            continue
-        board_vep = board_veps.get(tracker_id) or board_veps.get(str(tracker_id))
-        if (board_vep or {}).get("fields", {}).get("Status") in ("Removed from Milestone", "Complete"):
-            continue
-        issue = issues_by_number.get(tracker_id)
-        issue_bodies_by_id[tracker_id] = (
-            (board_vep or {}).get("body")
-            or (issue or {}).get("body")
-            or (issue or {}).get("body_preview")
-            or ""
-        )
-
-    # The tracker issues that exist, from the issue index plus the board: a
-    # reference naming one of these is a declaration, anything else (e.g. a
-    # kubevirt PR number) is not.
-    known_issue_numbers: set[int] = set(issues_by_number.keys())
-    for key in board_veps:
-        try:
-            known_issue_numbers.add(int(key))
-        except (TypeError, ValueError):
-            continue
-
-    pr_self_refs: dict[int, int | None] = {}
-    pr_candidates: dict[int, list[int]] = {}
-    for pr_num, pr_data in kubevirt_prs_by_number.items():
-        pr_self_refs[pr_num] = pr_data.get("vep_issue_number")
-        if pr_data.get("vep_issue_candidates"):
-            pr_candidates[pr_num] = pr_data["vep_issue_candidates"]
-    ownership = resolve_impl_pr_ownership(
-        issue_bodies_by_id, pr_self_refs,
-        known_issues=known_issue_numbers, pr_candidates=pr_candidates,
+    # Shared assembly (services.attribution.resolve_index_ownership): the
+    # same inputs the indexer's late enrichment pass resolves against, so
+    # the two cannot drift.
+    enhancements_prs = indexed_context.get("enhancements_prs", [])
+    ownership, proposal_ownership = resolve_index_ownership(
+        board_veps, issues_index, prs_index, enhancements_prs,
     )
 
     # Proposal-PR ownership: same reciprocity model, so the state's
     # enhancement_prs agree with the summary table (a tracker listing with
     # nothing competing owns a PR that declares nothing).
-    enhancements_prs = indexed_context.get("enhancements_prs", [])
     enhancements_by_number = {
         pr["number"]: pr for pr in enhancements_prs
         if isinstance(pr, dict) and pr.get("number")
     }
-    enh_self_refs: dict[int, int | None] = {}
-    enh_candidates: dict[int, list[int]] = {}
-    for pr_num, pr in enhancements_by_number.items():
-        enh_self_refs[pr_num] = pr.get("vep_issue_number")
-        if pr.get("vep_issue_candidates"):
-            enh_candidates[pr_num] = pr["vep_issue_candidates"]
-    proposal_ownership = resolve_proposal_pr_ownership(
-        issue_bodies_by_id, enh_self_refs,
-        known_issues=known_issue_numbers, pr_candidates=enh_candidates,
-    )
     enhancements_prs_by_vep: dict[int, list[dict[str, Any]]] = {}
     for pr_num, (owner, _conflict) in proposal_ownership.items():
         if owner is None or pr_num not in enhancements_by_number:
@@ -1022,6 +1174,7 @@ def fetch_veps_node(state: VEPState) -> Any:
                         except (ValueError, AttributeError):
                             pass
                     pr.labels = [l for l in (pr_data.get("labels") or []) if isinstance(l, str)]
+                    pr.is_draft = bool(pr_data.get("is_draft"))
                     pr.conversation = pr_data.get("conversation") or {}
                     enriched_impl_prs.append(pr)
                 else:
@@ -1032,16 +1185,18 @@ def fetch_veps_node(state: VEPState) -> Any:
 
             # Also add implementation PRs discovered via vep_issue_number in prs_index
             existing_pr_numbers = {pr.number for pr in vep_info.implementation_prs}
+            tracker_id = vep_info.tracking_issue_id
             for pr_data in prs_index:
                 if not isinstance(pr_data, dict):
                     continue
                 # A PR belongs here when it declares this tracker - either via
                 # its highest-priority reference or via any candidate that
                 # names this tracker (a garbage first candidate must not hide
-                # a later one that names this tracker).
+                # a later one that names this tracker). Compared as int: board
+                # keys are str after the JSON index-cache round-trip.
                 declares = (
-                    pr_data.get("vep_issue_number") == issue_number
-                    or issue_number in (pr_data.get("vep_issue_candidates") or [])
+                    pr_data.get("vep_issue_number") == tracker_id
+                    or tracker_id in (pr_data.get("vep_issue_candidates") or [])
                 )
                 if declares:
                     pr_num = pr_data.get("number")
@@ -1081,72 +1236,10 @@ def fetch_veps_node(state: VEPState) -> Any:
                             author=pr_data.get("author") or "unknown",
                             merged_at=merged_at,
                             labels=[l for l in (pr_data.get("labels") or []) if isinstance(l, str)],
+                            is_draft=bool(pr_data.get("is_draft")),
                             conversation=pr_data.get("conversation") or {},
                         )
                         vep_info.implementation_prs.append(pr)
-
-            # Also add implementation PRs from vep_to_pr_mappings (maps PRs by "vep-62" patterns in title/body)
-            # Note: vep_to_pr_mappings matches VEP mentions in both title AND body.
-            # Body mentions can be false positives (e.g., "depends on VEP-104" in a VEP-141 PR).
-            # Skip PRs whose title clearly indicates a DIFFERENT VEP.
-            vep_to_pr_mappings = indexed_context.get("vep_to_pr_mappings", {})
-            vep_key = str(issue_number)
-            title_vep_pattern = re.compile(r'vep[-\s#]?0*(\d+)', re.IGNORECASE)
-            for pr_data in vep_to_pr_mappings.get(vep_key, []):
-                pr_num = pr_data.get("number")
-                pr_url = pr_data.get("url", "")
-                if "enhancements" in pr_url:
-                    continue
-                # Skip backport PRs (PRs targeting non-main branches like release-1.x)
-                # vep_to_pr_mappings may lack base_ref; fall back to prs_index
-                base_ref = pr_data.get("base_ref")
-                if not base_ref and pr_num:
-                    idx = kubevirt_prs_by_number.get(pr_num)
-                    if idx:
-                        base_ref = idx.get("base_ref")
-                if base_ref and base_ref not in ("main", "master"):
-                    continue
-                # Skip if PR title references a different VEP number
-                pr_title = pr_data.get("title", "")
-                title_vep_matches = title_vep_pattern.findall(pr_title)
-                if title_vep_matches and str(issue_number) not in title_vep_matches:
-                    continue
-                if pr_num and pr_num not in existing_pr_numbers:
-                    existing_pr_numbers.add(pr_num)
-                    now = datetime.now(UTC)
-                    created = now
-                    updated = now
-                    merged_at = None
-                    try:
-                        if pr_data.get("created_at"):
-                            created = datetime.fromisoformat(pr_data["created_at"])
-                        if pr_data.get("updated_at"):
-                            updated = datetime.fromisoformat(pr_data["updated_at"])
-                        if pr_data.get("merged_at"):
-                            merged_at = datetime.fromisoformat(pr_data["merged_at"])
-                    except (ValueError, AttributeError):
-                        pass
-                    # vep_to_pr_mappings entries lack conversation/labels; fall back to prs_index
-                    conversation = pr_data.get("conversation")
-                    labels = [l for l in (pr_data.get("labels") or []) if isinstance(l, str)]
-                    if pr_num:
-                        idx = kubevirt_prs_by_number.get(pr_num)
-                        if idx:
-                            conversation = conversation or idx.get("conversation")
-                            labels = labels or [l for l in (idx.get("labels") or []) if isinstance(l, str)]
-                    pr = PRInfo(
-                        number=pr_num,
-                        title=pr_data.get("title", f"PR #{pr_num}"),
-                        url=pr_url or f"https://github.com/kubevirt/kubevirt/pull/{pr_num}",
-                        state="merged" if pr_data.get("merged") else pr_data.get("state", "unknown"),
-                        created_at=created,
-                        updated_at=updated,
-                        author="unknown",
-                        merged_at=merged_at,
-                        labels=labels,
-                        conversation=conversation or {},
-                    )
-                    vep_info.implementation_prs.append(pr)
 
             # Populate enhancement PRs (proposal PRs from kubevirt/enhancements),
             # with the same cycle scoping as the summary table: closed-unmerged
@@ -1183,8 +1276,10 @@ def fetch_veps_node(state: VEPState) -> Any:
                     state=pr_state,
                     created_at=created,
                     updated_at=updated,
-                    author="unknown",
+                    author=pr_data.get("author") or "unknown",
                     merged_at=merged_at,
+                    labels=[l for l in (pr_data.get("labels") or []) if isinstance(l, str)],
+                    is_draft=bool(pr_data.get("is_draft")),
                     conversation=pr_data.get("conversation") or {},
                 )
                 vep_info.enhancement_prs.append(pr)
@@ -1202,9 +1297,10 @@ def fetch_veps_node(state: VEPState) -> Any:
 
     # ---- Cross-VEP impl-PR reconciliation (one PR -> one VEP) ----
     # Each VEP's implementation_prs above was gathered independently per VEP:
-    # board data (per-issue body enumeration via board_vep["impl_prs"]),
-    # prs_index self-references, and title-based vep_to_pr_mappings - with no
-    # cross-VEP dedup. The same impl PR can be enumerated by more than one
+    # board data (per-issue body enumeration via board_vep["impl_prs"]) and
+    # prs_index self-references - with no cross-VEP dedup. A PR that only
+    # mentions a VEP in its title or body is never gathered: it is not
+    # attributed to it. The same impl PR can be enumerated by more than one
     # tracking issue's body (e.g. both VEP 25's and VEP 416's issues linking
     # PR #18750), which double-lists it across VEPs. The ownership map was
     # precomputed above the loop (same reconciliation the summary table
@@ -1248,12 +1344,23 @@ def fetch_veps_node(state: VEPState) -> Any:
         )
         _apply_tracker_scope_signals(
             vep_info, current_release, boundary, open_proposals, release_deadlines)
+        _apply_post_freeze_policy(vep_info, release_deadlines)
         scope_counts[vep_info.scope] = scope_counts.get(vep_info.scope, 0) + 1
         if vep_info.pending_ping is not None:
             log(f"VEP {vep_info.name}: pending ask by {vep_info.pending_ping.asked_by} "
                 f"unanswered for {vep_info.pending_ping.days_unanswered} day(s)",
                 node="fetch_veps")
     log(f"Tracker scope: {scope_counts}", node="fetch_veps")
+
+    # ---- Cross-VEP relations (first pass: links plus fact snapshots) ----
+    # The analysis adds each related VEP's computed level in a second pass,
+    # once every VEP's level exists. The tracker set is the issue index plus
+    # the board, same inputs the ownership assembly resolves against.
+    _attach_related_veps(discovered_veps, board_veps, issues_by_number,
+                         enhancements_prs,
+                         known_tracker_numbers(board_veps, issues_by_number))
+    related_count = sum(1 for vep in discovered_veps if vep.related_veps)
+    log(f"Cross-VEP relations: {related_count} VEP(s) linked to another VEP", node="fetch_veps")
 
     # ---- Debug subset filter (--veps) ----
     # Applied after reconciliation so the filtered VEPs still get fully
@@ -1262,6 +1369,15 @@ def fetch_veps_node(state: VEPState) -> Any:
     vep_filter = state.get("vep_filter") or []
     if vep_filter:
         discovered_veps = _filter_veps(discovered_veps, vep_filter)
+
+    # ---- Board hygiene (human fields, digest only) ----
+    # Computed here, where this cycle's index completeness is known.
+    board_hygiene = board_hygiene_digest(discovered_veps, current_release,
+                                         index_complete=not index_alerts)
+    log(f"Board hygiene: {len(board_hygiene)} digest line(s)", node="fetch_veps")
+
+    # Thread the previous cycle's level memory onto the rebuilt VEPs.
+    _carry_previous_attention(existing_veps, discovered_veps)
 
     # Log summary
     log("="*80, node="fetch_veps")
@@ -1296,5 +1412,6 @@ def fetch_veps_node(state: VEPState) -> Any:
         "last_check_times": last_check_times,
         "next_tasks": next_tasks,
         "sheets_need_update": True,
+        "board_hygiene": board_hygiene,
         **({"alerts": index_alerts} if index_alerts else {}),
     }

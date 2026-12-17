@@ -12,6 +12,10 @@ Layout:
 - `labels/` - machine-readable answer key, one JSONL record per VEP
   (`correct_urgency`, `proposal_prs`, `impl_prs` + `impl_prs_alt` for the
   debatable ancestry calls, `comment_factual_error`).
+- `urgency_rows.json` - the VEP-to-rubric-row mapping of the dev set
+  (plan item 6 examples). Eval-only tuning aid: the deterministic level is
+  computed from facts, never from this table, and no VEP number in it may
+  reach the prompt or the governance doc (CI enforces the latter).
 - `fixtures/` - the agent's board fields as of a given board snapshot.
   `board-20261129.json` is the dev set (86 rows, 85 labelled). Public
   GitHub data, tokens stripped.

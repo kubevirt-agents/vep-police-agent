@@ -380,13 +380,13 @@ def _get_tool_documentation(tool_name: str) -> str:
 - GitHub's search API requires this qualifier to distinguish between issues and pull requests
 
 CORRECT EXAMPLES:
-- "repo:kubevirt/enhancements \"VEP 160\" is:issue" (searches for issues)
-- "org:kubevirt \"VEP 160\" is:pull-request" (searches for pull requests)
+- "repo:kubevirt/enhancements \"VEP 42\" is:issue" (searches for issues)
+- "org:kubevirt \"VEP 42\" is:pull-request" (searches for pull requests)
 - "repo:kubevirt/enhancements label:vep is:issue" (searches for issues with vep label)
 - "repo:kubevirt/enhancements is:issue state:open" (all open issues)
 
 INCORRECT (will fail with 422 error):
-- "repo:kubevirt/enhancements \"VEP 160\"" (missing is:issue or is:pull-request)
+- "repo:kubevirt/enhancements \"VEP 42\"" (missing is:issue or is:pull-request)
 - "org:kubevirt VEP" (missing is:issue or is:pull-request)
 
 If you need both issues and PRs, make two separate queries.""",

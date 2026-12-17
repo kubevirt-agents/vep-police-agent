@@ -1,37 +1,61 @@
-"""Deadline context fetch node - fetches deadline-related data for VEPs.
+"""Deadline context node - computes deadline-related data for VEPs.
 
-This is a FETCH node - it only gathers raw data, NO analysis.
-Analysis is done by analyze_combined which has access to ALL context at once.
+Deterministic: the freeze dates come from the indexed sig-release schedule
+(the same source the phase clock and the phase-risk checks trust), so the
+date math needs no LLM. The context keeps the shape the analysis reads
+(days_until_ef/cf, ef/cf_passed, vep_merged, target_release).
 """
 
-import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any
 
-from services.llm_helper import invoke_llm_fetch
-from services.response_models import FetchResponse
+from services.indexer import create_indexed_context
 from services.utils import log
 from state import ReleaseSchedule, VEPState
 
 
-class DeadlineFetchResponse(FetchResponse):
-    """Response model for deadline fetch."""
-    release_schedule: ReleaseSchedule | None = None
+def _deadline_date(value: Any) -> date | None:
+    """Parse an indexed deadline value (an ISO date string)."""
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (ValueError, TypeError):
+        return None
+
+
+def _schedule_from_index(indexed_context: dict[str, Any]) -> ReleaseSchedule | None:
+    """Build the release schedule from the indexed sig-release parse.
+
+    The indexer already read and parsed the same schedule files this used to
+    be fetched for, so the state keeps a schedule on fresh cycles too.
+    """
+    deadlines = indexed_context.get("release_deadlines") or {}
+    version = indexed_context.get("current_release")
+    ef = _deadline_date(deadlines.get("enhancement_freeze"))
+    cf = _deadline_date(deadlines.get("code_freeze"))
+    ga = _deadline_date(deadlines.get("ga"))
+    if not (version and ef and cf and ga):
+        log("Indexed schedule incomplete, leaving the release schedule unset", node="check_deadlines", level="WARNING")
+        return None
+    return ReleaseSchedule(
+        version=version,
+        enhancement_freeze=datetime.combine(ef, time.min, tzinfo=UTC),
+        code_freeze=datetime.combine(cf, time.min, tzinfo=UTC),
+        kubevirt_release=datetime.combine(ga, time.min, tzinfo=UTC),
+        freeze_delays=[],
+    )
 
 
 def check_deadlines_node(state: VEPState) -> Any:
-    """Fetch deadline-related context for VEPs.
+    """Compute deadline context for VEPs from the indexed release schedule.
 
-    This is a FETCH node using lightweight LLM. It:
-    1. Fetches release schedule from kubevirt/sig-release (if not cached)
-    2. Computes days until EF and CF for each VEP
-    3. Stores raw deadline data in vep.context.deadline
-
-    NO analysis is done here - that's handled by analyze_combined.
+    Stores the raw deadline data in vep.context.deadline via
+    vep_updates_by_check (the merge node applies it). NO analysis is done
+    here - that's handled by analyze_combined.
     """
     veps = state.get("veps", [])
-    veps_count = len(veps)
-    log(f"Fetching deadline context for {veps_count} VEP(s)", node="check_deadlines")
+    log(f"Computing deadline context for {len(veps)} VEP(s)", node="check_deadlines")
 
     last_check_times = state.get("last_check_times", {})
     last_check_times["check_deadlines"] = datetime.now(UTC)
@@ -41,70 +65,39 @@ def check_deadlines_node(state: VEPState) -> Any:
             "last_check_times": last_check_times,
         }
 
-    # Build system prompt - FETCH ONLY, no analysis
-    system_prompt = """You are a lightweight data fetcher for VEP deadline information.
+    index_cache_minutes = state.get("index_cache_minutes", 60)
+    indexed_context = create_indexed_context(cache_max_age_minutes=index_cache_minutes)
+    deadlines = indexed_context.get("release_deadlines") or {}
 
-Your task is to FETCH raw data only - do NOT analyze or generate alerts.
+    today = datetime.now(UTC).date()
+    ef = _deadline_date(deadlines.get("enhancement_freeze"))
+    cf = _deadline_date(deadlines.get("code_freeze"))
 
-FETCH TASKS:
-1. If release_schedule is null/missing, fetch it from kubevirt/sig-release repo
-   - Look for schedule files with Enhancement Freeze (EF) and Code Freeze (CF) dates
-2. For each VEP, compute and return:
-   - days_until_ef: int (negative if passed)
-   - days_until_cf: int (negative if passed)
-   - ef_passed: bool
-   - cf_passed: bool
-   - vep_merged: bool (is the VEP PR merged?)
-   - target_release: str (which release this VEP targets)
-
-IMPORTANT: Do NOT analyze risk, do NOT generate insights, do NOT make recommendations.
-Just fetch and compute the raw data. Analysis is done by a separate node.
-
-Return context_updates with the raw deadline data for each VEP."""
-
-    # Serialize minimal state for LLM
-    release_schedule = state.get("release_schedule")
-    context = {
-        "veps": [{"tracking_issue_id": vep.tracking_issue_id, "name": vep.name, "title": vep.title,
-                  "target_release": vep.target_release, "compliance": vep.compliance.model_dump()} for vep in veps],
-        "release_schedule": release_schedule.model_dump(mode='json') if release_schedule else None,
-        "current_release": state.get("current_release"),
-        "today": datetime.now(UTC).strftime("%Y-%m-%d"),
-    }
-
-    user_prompt = f"""Fetch deadline context for these VEPs:
-
-{json.dumps(context, indent=2, default=str)}
-
-For each VEP, return a context_update with tracking_issue_id and context_data containing:
-- days_until_ef, days_until_cf, ef_passed, cf_passed, vep_merged, target_release
-
-If release_schedule is missing, fetch it first using GitHub MCP tools."""
-
-    # Invoke lightweight LLM to fetch data
-    result = invoke_llm_fetch("check_deadlines", context, system_prompt, user_prompt, DeadlineFetchResponse)
-
-    # Store context updates for merge node to apply
-    # We store the raw context data keyed by VEP ID - merge node will apply to veps
-    context_by_id = {cu.tracking_issue_id: cu.context_data for cu in result.context_updates}
+    context_by_id = {}
+    for vep in veps:
+        context_by_id[vep.tracking_issue_id] = {
+            "days_until_ef": (ef - today).days if ef else None,
+            "days_until_cf": (cf - today).days if cf else None,
+            "ef_passed": bool(ef and today >= ef),
+            "cf_passed": bool(cf and today >= cf),
+            "vep_merged": any(
+                (pr.state or "").lower() == "merged" for pr in vep.enhancement_prs
+            ),
+            "target_release": vep.target_release,
+        }
 
     # Store in vep_updates_by_check for merge node
     vep_updates_by_check = state.get("vep_updates_by_check", {})
     vep_updates_by_check["check_deadlines"] = {"context_field": "deadline", "updates": context_by_id}
 
-    # Update release schedule if LLM fetched it
-    release_schedule_out = state.get("release_schedule")
+    # The indexed context is the single source of the current release. The
+    # schedule is built from the same indexed parse when the state has none.
+    release_schedule_out = state.get("release_schedule") or _schedule_from_index(indexed_context)
 
-    if result.release_schedule:
-        release_schedule_out = result.release_schedule
-        log(f"Fetched release schedule for {result.release_schedule.version}", node="check_deadlines")
-
-    log(f"Fetched deadline context for {len(context_by_id)} VEP(s)", node="check_deadlines")
+    log(f"Computed deadline context for {len(context_by_id)} VEP(s)", node="check_deadlines")
 
     return {
         "last_check_times": last_check_times,
-        # The indexed context is the single source of the current release:
-        # a fetch-tier answer must not rename it for analysis.
         "current_release": state.get("current_release"),
         "release_schedule": release_schedule_out,
         "vep_updates_by_check": vep_updates_by_check,

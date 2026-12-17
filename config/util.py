@@ -8,7 +8,7 @@ HEAVY_MODEL = os.getenv("HEAVY_MODEL", "gemini-4-neon")
 
 # Thinking level per tier; "" = model default.
 FAST_THINKING_LEVEL = os.getenv("FAST_THINKING_LEVEL", "low")
-HEAVY_THINKING_LEVEL = os.getenv("HEAVY_THINKING_LEVEL", "medium")
+HEAVY_THINKING_LEVEL = os.getenv("HEAVY_THINKING_LEVEL", "high")
 
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", FAST_MODEL)
 

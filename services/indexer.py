@@ -17,8 +17,10 @@ from services.attribution import (
     extract_tracking_candidates,
     extract_tracking_issue,
     parse_enumerated_impl_prs,
+    resolve_index_ownership,
 )
 from services.graphql_client import (
+    ENHANCEMENTS_REPO,
     fetch_merge_base_commit,
     fetch_pr_conversation,
     fetch_repository_issues,
@@ -42,8 +44,11 @@ INDEX_CACHE_REQUIRED_KEYS = (
 # when grounding reviewer sentiment (see derive_pr_conversation_signals).
 # kubevirt-commenter-bot is the lifecycle bot that applies lifecycle/stale and
 # lifecycle/rotten labels - counting its comments as human activity makes a
-# rotten PR look freshly active. kubevirt-prow is the CI bot.
-BOT_LOGINS = {"kubevirt-bot", "k8s-ci-robot", "kubevirt-prow", "kubevirt-commenter-bot"}
+# rotten PR look freshly active. kubevirt-prow is the CI bot. coderabbitai is
+# the review-automation app: GraphQL reports its login without the [bot]
+# suffix the generic check relies on.
+BOT_LOGINS = {"kubevirt-bot", "k8s-ci-robot", "kubevirt-prow", "kubevirt-commenter-bot",
+              "coderabbitai"}
 
 # The kubevirt PR search runs each phrase over six-month creation windows.
 # GitHub's search index serves at most 1000 results per query and the two
@@ -89,11 +94,53 @@ def _kubevirt_pr_search_queries(now: datetime | None = None) -> list[str]:
     return queries
 
 
-def _is_bot_login(login: str | None) -> bool:
+def is_bot_login(login: str | None) -> bool:
     """Return True if login is a known bot account (exact match or bot suffixes)."""
     if not login:
         return False
     return login in BOT_LOGINS or login.endswith(("[bot]", "-bot"))
+
+
+def is_blocking_label(label: str) -> bool:
+    """Return True if a PR label blocks merging or marks dormancy.
+
+    Covers Prow hold labels, a failing DCO, rebase rot and the lifecycle
+    labels (stale marks 45+ days of dormancy, rotten 90+). A blocking fact
+    only - a lifecycle label is a consequence of silence, not whose turn it
+    is. Shared by the index-time PR-state derivation and the analysis-side
+    impl-PR guard so the two can never disagree on what "blocked" means.
+    """
+    return (
+        label.startswith(("do-not-merge/", "lifecycle/"))
+        or label in ("needs-rebase", "dco-signoff: no")
+    )
+
+
+def _is_slash_only(text: str | None) -> bool:
+    """Return True if a comment/review body is nothing but slash commands.
+
+    Prow commands (/lgtm, /hold, /cc, /remove-lifecycle ...) are automation
+    input, not discussion: counting them as human activity hides dormancy
+    behind a month-old /remove-lifecycle. A body with any prose line is a
+    real comment, even when it also carries commands.
+    """
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return bool(lines) and all(line.startswith("/") for line in lines)
+
+
+def _commands_hold(text: str | None) -> bool:
+    """Return True if a comment/review body issues the /hold command.
+
+    Prow parses /hold as the first token of a line, with or without trailing
+    prose or arguments. "/hold clear" releases the hold instead of placing
+    it, so it does not count.
+    """
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if (stripped == "/hold" or stripped.startswith("/hold ")) and (
+                not stripped.startswith("/hold clear")):
+            return True
+    return False
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
@@ -109,53 +156,290 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
     return parsed
 
 
-def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> dict[str, Any]:
-    """Pure derivation of grounded reviewer-sentiment signals from a PR conversation payload.
+# Review states that carry a verdict. COMMENTED reviews never overwrite a
+# reviewer's standing verdict, PENDING ones are not submitted yet, and a
+# DISMISSED review no longer stands.
+_VERDICT_STATES = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
 
-    No I/O — this is the testable core of WS3's conversation grounding. Takes the
+# Labels whose presence makes a PR the author's to fix (the author must
+# re-sign or rebase). Lifecycle labels are deliberately absent: the bot
+# applies them as a consequence of silence, so crediting them to the author
+# inverts whose-turn on exactly the long-waiting PRs. Holds are attributed
+# separately.
+_AUTHOR_BLOCKERS = ("needs-rebase", "dco-signoff: no")
+
+# How close a human comment/review must precede a bot-applied label event to
+# be credited as the command that caused it (prow applies labels in seconds).
+_LABEL_COMMAND_WINDOW = timedelta(minutes=5)
+
+
+def _label_events(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """LabeledEvent nodes from the conversation timeline, oldest first."""
+    nodes = ((payload.get("timelineItems") or {}).get("nodes")) or []
+    events = []
+    for node in nodes:
+        if not node or node.get("__typename") != "LabeledEvent":
+            continue
+        label = (node.get("label") or {}).get("name")
+        created_at = _parse_iso_datetime(node.get("createdAt"))
+        if label and created_at:
+            events.append({
+                "label": label,
+                "actor": (node.get("actor") or {}).get("login"),
+                "at": created_at,
+            })
+    events.sort(key=lambda event: event["at"])
+    return events
+
+
+def _latest_label_event(events: list[dict[str, Any]], label: str) -> dict[str, Any] | None:
+    """The most recent LabeledEvent for a label (a removed-and-re-added label
+    counts from its re-addition)."""
+    for event in reversed(events):
+        if event["label"] == label:
+            return event
+    return None
+
+
+def _hold_placed_by_author(
+    hold_labels: list[str],
+    events: list[dict[str, Any]],
+    command_events: list[tuple[datetime, str]],
+    author: str | None,
+) -> bool:
+    """Return True when a present hold label was placed by the PR author.
+
+    Prow applies hold labels on behalf of /hold commands, so the LabeledEvent
+    actor is the bot. The human behind the command is found in the closest
+    preceding command event: a comment that issues /hold (a bare command
+    counts - the command itself is the signal, unlike for activity measures),
+    or any review submission (the command can sit in an inline review comment
+    the payload does not carry as text). Restricting comment candidates to
+    actual /hold commands keeps unrelated slash commands (a /test next to a
+    bot policy hold) from being credited. A label event with a human actor
+    (added through the UI) is attributed directly.
+    """
+    if not author:
+        return False
+    for label in hold_labels:
+        event = _latest_label_event(events, label)
+        if event is None:
+            continue
+        placer = event["actor"]
+        if is_bot_login(placer):
+            placer = None
+            for at, login in reversed(command_events):
+                if event["at"] - _LABEL_COMMAND_WINDOW <= at <= event["at"]:
+                    placer = login
+                    break
+        if placer == author:
+            return True
+    return False
+
+
+def _ready_for_review_at(payload: dict[str, Any]) -> datetime | None:
+    """The latest ReadyForReviewEvent timestamp (a draft marked ready).
+
+    Fetched as its own aliased timelineItems connection (last: 1) so a busy
+    label-event timeline can never crowd the event out.
+    """
+    nodes = ((payload.get("readyForReview") or {}).get("nodes")) or []
+    for node in nodes:
+        created_at = _parse_iso_datetime(node.get("createdAt"))
+        if created_at:
+            return created_at
+    return None
+
+
+def _push_times(payload: dict[str, Any]) -> list[datetime]:
+    """Author push timestamps (force pushes and added commits), oldest first.
+
+    Fetched as its own aliased timelineItems connection so label events
+    cannot crowd the pushes out of the window.
+    """
+    nodes = ((payload.get("pushes") or {}).get("nodes")) or []
+    times = []
+    for node in nodes:
+        # HeadRefForcePushedEvent carries createdAt; for PullRequestCommit
+        # the push time matters (a commit authored before an engagement can
+        # be pushed after it), so pushedDate is preferred with
+        # committedDate as fallback, exactly like last_commit_date.
+        at = _parse_iso_datetime(node.get("createdAt"))
+        if at is None:
+            commit = node.get("commit") or {}
+            at = (_parse_iso_datetime(commit.get("pushedDate"))
+                  or _parse_iso_datetime(commit.get("committedDate")))
+        if at:
+            times.append(at)
+    return sorted(times)
+
+
+def _reviewer_turn_start(
+    human_events: list[tuple[datetime, str]],
+    push_times: list[datetime],
+    ready_at: datetime | None,
+    author: str | None,
+) -> datetime | None:
+    """When the reviewers' turn started (awaiting review / re-review waits).
+
+    A maintainer's engagement (review or comment) hands the turn to the
+    author, the author answers with a push, and that first push starts the
+    reviewers' turn; a later rebase does not restart the clock unless a
+    maintainer engaged after the answering push (then the next push starts
+    it). With no maintainer engagement ever, the turn counts from
+    ready-for-review. When the author has not pushed since the engagement,
+    None is returned so the caller's last-commit start applies. Bots and
+    slash-only command bodies are already excluded from human_events.
+    """
+    engaged_at = max(
+        (at for at, login in human_events if login != author), default=None)
+    if engaged_at is None:
+        return ready_at
+    for at in push_times:
+        if at > engaged_at:
+            return at
+    return None
+
+
+def _waiting_state(
+    is_draft: bool,
+    labels: list[str],
+    blocking_labels: list[str],
+    has_lgtm: bool,
+    has_approved: bool,
+    unaddressed_cr: datetime | None,
+    standing_cr: datetime | None,
+    last_commit: datetime | None,
+    hold_labels: list[str],
+    own_hold: bool,
+    label_events: list[dict[str, Any]],
+    reviewer_start: datetime | None = None,
+) -> tuple[str | None, str | None, datetime | None]:
+    """Whose turn a PR is on, why, and when that turn started.
+
+    Precedence: author-side states first (draft, own hold, author-side
+    blocking labels, an unaddressed change request), then the label-based
+    merge-ready state - a PR carrying both lgtm and approved has no computed
+    turn, because Prow merges on labels: a stale undismissed change request
+    no longer represents owed re-review (a hold label stays a blocking
+    fact) - then reviewer-side ones (a push after a standing change request
+    needs that reviewer's re-review, a lgtm without approve is the
+    approver's), then the general awaiting-review default. The two
+    re-review/awaiting waits start at reviewer_start when given (see
+    _reviewer_turn_start: the first push after the latest maintainer
+    engagement, or ready-for-review when nobody ever engaged), else at the
+    last commit. The lgtm-missing wait keeps the last-commit/approve start -
+    a push drops the lgtm, so the last push is the right clock there.
+    approved without lgtm is the reviewers' turn: Prow needs both labels to
+    merge, and a push usually dropped the lgtm while the approve persisted.
+    Roles only - names never enter this.
+    """
+    if is_draft or "do-not-merge/work-in-progress" in labels:
+        return "author", "draft" if is_draft else "work in progress", last_commit
+    if own_hold:
+        hold_dates = [_latest_label_event(label_events, l)["at"] for l in hold_labels
+                      if _latest_label_event(label_events, l)]
+        return "author", "own hold", min(hold_dates) if hold_dates else last_commit
+    author_blockers = [l for l in blocking_labels if l in _AUTHOR_BLOCKERS]
+    if author_blockers:
+        dates = [_latest_label_event(label_events, l)["at"] for l in author_blockers
+                 if _latest_label_event(label_events, l)]
+        return ("author", "blocked by " + ", ".join(author_blockers),
+                min(dates) if dates else last_commit)
+    if unaddressed_cr is not None:
+        return "author", "unaddressed change request", unaddressed_cr
+    if has_approved and has_lgtm:
+        return None, "approved", None
+    if standing_cr is not None:
+        return "reviewers", "re-review after push", reviewer_start or last_commit
+    if has_lgtm:
+        lgtm_event = _latest_label_event(label_events, "lgtm")
+        return "approver", "lgtm without approve", (lgtm_event or {}).get("at") or last_commit
+    if has_approved:
+        approved_event = _latest_label_event(label_events, "approved")
+        # The lgtm wait began when the current code landed (a push drops the
+        # lgtm) or when the approve arrived, whichever is later.
+        starts = [d for d in ((approved_event or {}).get("at"), last_commit) if d]
+        return "reviewers", "lgtm missing", max(starts) if starts else None
+    return "reviewers", "awaiting review", reviewer_start or last_commit
+
+
+def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Pure derivation of per-PR state signals from a PR conversation payload.
+
+    No I/O - this is the testable core of the conversation grounding. Takes the
     raw `pullRequest` GraphQL payload (see graphql_client.fetch_pr_conversation)
     and `now` (injected for testability) and derives:
-    - Latest per-reviewer review state (approved/changes-requested counts).
-    - Whether an outstanding CHANGES_REQUESTED is unaddressed (no newer commit
-      push and no later review-dismissal event for that reviewer).
-    - Last human comment/review author + date, and days since last human
-      activity (bot accounts excluded).
+
+    - Each reviewer's latest non-COMMENTED review. A CHANGES_REQUESTED stands
+      until that reviewer approves or the review is dismissed (state DISMISSED)
+      - later COMMENTED reviews by the same reviewer do not clear it.
+    - changes_requested_unaddressed: a standing change request with no newer
+      commit push (the author has not reacted yet).
+    - Draft state, labels, blocking labels, lgtm/approved label presence, and
+      when the approved-vep label was last applied (timeline label event).
+    - waiting_on (author | reviewers | approver | None), waiting_reason and
+      waiting_days (see _waiting_state): whose turn it is and since when -
+      the awaiting-review/re-review waits count from the first author push
+      after the latest maintainer engagement (a later rebase restarts
+      nothing), or from ready-for-review when no maintainer ever engaged.
+    - Human activity: last comment/review author + date and days since, with
+      bots and slash-command-only bodies excluded; days since the author's
+      own last action (push or human comment/review); recent human comments
+      with (truncated) bodies. The PR author's own login, so consumers can
+      tell the author's events from maintainer engagement.
 
     Args:
         payload: Raw `pullRequest` payload dict (possibly empty/partial).
         now: Current time, injected so callers can test with fixed clocks.
 
     Returns:
-        Dict matching the WS3 "Structured field shape" (see plan):
-        reviews, approved_count, changes_requested_count, review_count,
-        changes_requested_unaddressed, unaddressed_by, last_comment_author,
-        last_comment_date, days_since_last_human_activity, last_commit_pushed_at.
+        Dict of PR-state facts (see above). Empty/missing input yields safe
+        defaults, so cached conversations from older shapes stay loadable.
     """
     payload = payload or {}
 
-    # Latest review state per reviewer (GitHub already collapses to one per author).
-    latest_review_nodes = ((payload.get("latestReviews") or {}).get("nodes")) or []
-    reviews = []
-    for node in latest_review_nodes:
+    author = (payload.get("author") or {}).get("login")
+    labels = sorted({
+        node.get("name")
+        for node in ((payload.get("labels") or {}).get("nodes")) or []
+        if isinstance(node, dict) and node.get("name")
+    })
+    is_draft = bool(payload.get("isDraft"))
+    blocking_labels = [l for l in labels if is_blocking_label(l)]
+    has_lgtm = "lgtm" in labels
+    has_approved = "approved" in labels
+
+    # Per-reviewer verdicts: walk all reviews in order, keep the newest
+    # verdict per reviewer (comment-only reviews never overwrite one).
+    review_nodes = ((payload.get("reviews") or {}).get("nodes")) or []
+    verdicts: dict[str, dict[str, Any]] = {}
+    reviewers: set[str] = set()
+    for node in review_nodes:
         if not node:
             continue
-        author = (node.get("author") or {}).get("login")
+        login = (node.get("author") or {}).get("login")
         state = node.get("state")
-        if not author or not state:
+        if not login or not state:
             continue
-        reviews.append({
-            "author": author,
-            "state": state,
-            "submitted_at": node.get("submittedAt"),
-        })
+        if state != "PENDING":
+            reviewers.add(login)
+        if state in _VERDICT_STATES:
+            verdicts[login] = {
+                "author": login,
+                "state": state,
+                "submitted_at": node.get("submittedAt"),
+            }
+    reviews = list(verdicts.values())
 
     approved_count = sum(1 for r in reviews if r["state"] == "APPROVED")
     changes_requested_count = sum(1 for r in reviews if r["state"] == "CHANGES_REQUESTED")
-    review_count = len(reviews)
+    review_count = len(reviewers)
 
     # Most recent commit push (or commit date if push date is unavailable) —
     # used to decide whether a changes-requested review has been addressed.
-    commit_nodes = ((payload.get("commits") or {}).get("nodes")) or []
+    commits = payload.get("commits") or {}
+    commit_nodes = commits.get("nodes") or []
     last_commit_date = None
     if commit_nodes:
         commit = (commit_nodes[-1] or {}).get("commit") or {}
@@ -163,62 +447,130 @@ def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> di
             _parse_iso_datetime(commit.get("pushedDate"))
             or _parse_iso_datetime(commit.get("committedDate"))
         )
+    commit_count = commits.get("totalCount") if isinstance(commits, dict) else None
 
-    # Review-dismissal events also "address" a changes-requested review.
-    timeline_nodes = ((payload.get("timelineItems") or {}).get("nodes")) or []
-    dismissal_dates = []
-    for node in timeline_nodes:
-        if not node or node.get("__typename") != "ReviewDismissedEvent":
-            continue
-        dismissed_at = _parse_iso_datetime(node.get("createdAt"))
-        if dismissed_at:
-            dismissal_dates.append(dismissed_at)
-    last_dismissal = max(dismissal_dates) if dismissal_dates else None
-
-    unaddressed_by = []
-    for r in reviews:
-        if r["state"] != "CHANGES_REQUESTED":
-            continue
+    # A standing change request is unaddressed while no push has followed it.
+    standing_crs = [r for r in reviews if r["state"] == "CHANGES_REQUESTED"]
+    unaddressed_crs = []
+    for r in standing_crs:
         submitted_at = _parse_iso_datetime(r["submitted_at"])
         if submitted_at is None:
             # No timestamp to compare against — treat conservatively as unaddressed.
-            unaddressed_by.append(r["author"])
+            unaddressed_crs.append(r)
             continue
-        addressed_by_commit = last_commit_date is not None and last_commit_date > submitted_at
-        addressed_by_dismissal = last_dismissal is not None and last_dismissal > submitted_at
-        if not addressed_by_commit and not addressed_by_dismissal:
-            unaddressed_by.append(r["author"])
+        if last_commit_date is None or last_commit_date <= submitted_at:
+            unaddressed_crs.append(r)
+    unaddressed_by = sorted({r["author"] for r in unaddressed_crs})
+    changes_requested_unaddressed = bool(unaddressed_crs)
 
-    changes_requested_unaddressed = len(unaddressed_by) > 0
-
-    # Last human activity = max(comments, review submissions), bots excluded.
+    # Human activity: comments and review submissions, bots and slash-only
+    # command bodies excluded. An empty-body COMMENTED review still counts -
+    # it may carry inline comments the payload does not include.
     human_events: list[tuple[datetime, str]] = []
+    human_comments: list[tuple[datetime, str, str]] = []
+    # Hold-command attribution pool: /hold-issuing comments (bare commands
+    # included - the command itself is the signal) plus every review
+    # submission (the command may sit in an inline review comment).
+    command_events: list[tuple[datetime, str]] = []
 
     comment_nodes = ((payload.get("comments") or {}).get("nodes")) or []
     for node in comment_nodes:
         if not node:
             continue
-        author = (node.get("author") or {}).get("login")
+        login = (node.get("author") or {}).get("login")
         created_at = _parse_iso_datetime(node.get("createdAt"))
-        if created_at and not _is_bot_login(author):
-            human_events.append((created_at, author))
+        if created_at is None or is_bot_login(login):
+            continue
+        body = node.get("body") or ""
+        if _commands_hold(body):
+            command_events.append((created_at, login))
+        if _is_slash_only(body):
+            continue
+        human_events.append((created_at, login))
+        human_comments.append((created_at, login, body))
 
-    for r in reviews:
-        submitted_at = _parse_iso_datetime(r["submitted_at"])
-        if submitted_at and not _is_bot_login(r["author"]):
-            human_events.append((submitted_at, r["author"]))
+    for node in review_nodes:
+        if not node:
+            continue
+        login = (node.get("author") or {}).get("login")
+        submitted_at = _parse_iso_datetime(node.get("submittedAt"))
+        if submitted_at is None or is_bot_login(login):
+            continue
+        command_events.append((submitted_at, login))
+        if node.get("state") == "COMMENTED" and _is_slash_only(node.get("body")):
+            continue
+        human_events.append((submitted_at, login))
+
+    human_events.sort(key=lambda event: event[0])
+    human_comments.sort(key=lambda event: event[0])
+    command_events.sort(key=lambda event: event[0])
 
     last_comment_author = None
     last_comment_date = None
     days_since_last_human_activity = None
     if human_events:
-        human_events.sort(key=lambda event: event[0])
         most_recent_date, most_recent_author = human_events[-1]
         last_comment_author = most_recent_author
         last_comment_date = most_recent_date.isoformat()
         days_since_last_human_activity = max(0, (now - most_recent_date).days)
 
+    # The author's own last action: a push or a human comment/review.
+    author_events = [at for at, login in human_events if login == author]
+    if author and last_commit_date is not None:
+        author_events.append(last_commit_date)
+    days_since_author_activity = (
+        max(0, (now - max(author_events)).days) if author_events else None
+    )
+
+    # Whose turn it is. An empty payload (failed fetch) carries no evidence,
+    # so no turn is claimed from it.
+    label_events = _label_events(payload)
+    has_evidence = bool(review_nodes or labels or is_draft or last_commit_date)
+    if has_evidence:
+        hold_labels = [l for l in labels if l.startswith("do-not-merge/")]
+        own_hold = _hold_placed_by_author(hold_labels, label_events, command_events, author)
+        unaddressed_cr_dates = [_parse_iso_datetime(r["submitted_at"]) for r in unaddressed_crs]
+        unaddressed_cr = min([d for d in unaddressed_cr_dates if d], default=None)
+        standing_cr_dates = [_parse_iso_datetime(r["submitted_at"]) for r in standing_crs]
+        standing_cr = min([d for d in standing_cr_dates if d], default=None)
+
+        # When the reviewers' turn started: the first author push after the
+        # latest maintainer engagement (a later rebase re-asks nothing), or
+        # ready-for-review when no maintainer ever engaged (see
+        # _reviewer_turn_start).
+        reviewer_start = _reviewer_turn_start(
+            human_events, _push_times(payload),
+            _ready_for_review_at(payload) or _parse_iso_datetime(payload.get("createdAt")),
+            author,
+        )
+
+        waiting_on, waiting_reason, turn_start = _waiting_state(
+            is_draft, labels, blocking_labels, has_lgtm, has_approved,
+            unaddressed_cr, standing_cr, last_commit_date, hold_labels, own_hold,
+            label_events, reviewer_start,
+        )
+        waiting_days = max(0, (now - turn_start).days) if turn_start else None
+    else:
+        waiting_on, waiting_reason, waiting_days = None, None, None
+
+    # When the approved-vep label was (last) applied - the freeze merge
+    # eligibility starts at that event, and prow may re-apply it after a
+    # removal. Only meaningful while the label is on: a removal without a
+    # later re-add leaves the event stale, so the current labels gate it.
+    approved_vep_event = (
+        _latest_label_event(label_events, "approved-vep")
+        if "approved-vep" in labels else None
+    )
+    approved_vep_labeled_at = (
+        approved_vep_event["at"].isoformat() if approved_vep_event else None)
+
+    recent_comments = [
+        {"author": login, "created_at": at.isoformat(), "body": body[:200]}
+        for at, login, body in human_comments[-5:]
+    ]
+
     return {
+        "author": author,
         "reviews": reviews,
         "approved_count": approved_count,
         "changes_requested_count": changes_requested_count,
@@ -229,19 +581,57 @@ def derive_pr_conversation_signals(payload: dict[str, Any], now: datetime) -> di
         "last_comment_date": last_comment_date,
         "days_since_last_human_activity": days_since_last_human_activity,
         "last_commit_pushed_at": last_commit_date.isoformat() if last_commit_date else None,
+        "is_draft": is_draft,
+        "labels": labels,
+        "blocking_labels": blocking_labels,
+        "has_lgtm": has_lgtm,
+        "has_approved": has_approved,
+        "approved_vep_labeled_at": approved_vep_labeled_at,
+        "commit_count": commit_count,
+        "waiting_on": waiting_on,
+        "waiting_reason": waiting_reason,
+        "waiting_days": waiting_days,
+        "days_since_author_activity": days_since_author_activity,
+        "recent_comments": recent_comments,
     }
 
 
+def _ground_pr_conversation(pr_data: dict[str, Any], owner: str, repo: str) -> None:
+    """Fetch one PR's conversation and derive its state signals in place.
+
+    Sets "conversation" ({} on fetch failure, so the attempt is recorded and
+    not retried by a later pass) and back-fills "review_count" for
+    back-compat (consumed by check_phase_risks). Shared by the per-listing
+    enrichment pass and the post-assembly pass for late-attributed PRs.
+    """
+    pr_number = pr_data.get("number")
+    try:
+        time.sleep(API_DELAY)
+        payload = _call_with_retry(
+            fetch_pr_conversation,
+            owner=owner,
+            repo=repo,
+            number=pr_number,
+        )
+        conversation = derive_pr_conversation_signals(payload or {}, datetime.now(UTC))
+    except Exception as e:
+        log(f"Error fetching conversation for PR #{pr_number}: {e}", node="indexer", level="DEBUG")
+        conversation = {}
+    pr_data["conversation"] = conversation
+    if conversation:
+        pr_data["review_count"] = conversation.get("review_count", pr_data.get("review_count"))
+
+
 def _enrich_prs_with_conversation_signals(prs: list[dict[str, Any]], owner: str, repo: str) -> None:
-    """Ground reviewer sentiment for candidate PRs (open + VEP-linked) in-place.
+    """Ground per-PR state for candidate PRs (open + VEP-linked) in-place.
 
     Shared by index_kubevirt_prs (implementation PRs) and index_enhancements_prs
     (proposal/design PRs) — attention during the design phase depends on the
     same grounded conversation signals as implementation review. Fetches
-    review states/comments/dismissals via GraphQL and derives structured
-    signals (see derive_pr_conversation_signals) instead of relying on review
-    counts alone. Mutates each candidate dict in place, setting "conversation"
-    and back-filling "review_count" for back-compat.
+    reviews, comments, label events, draft state and labels via GraphQL and
+    derives structured signals (see derive_pr_conversation_signals) instead of
+    relying on review counts alone. PRs that only become attributable later
+    (after this pass runs) are covered by _enrich_attributed_prs.
     """
     candidate_prs = [
         p for p in prs
@@ -249,25 +639,49 @@ def _enrich_prs_with_conversation_signals(prs: list[dict[str, Any]], owner: str,
     ]
     log(f"Enriching conversation signals for {len(candidate_prs)} candidate PR(s) in {owner}/{repo}", node="indexer")
     for pr_data in candidate_prs:
-        pr_number = pr_data.get("number")
-        if not pr_number:
+        if not pr_data.get("number"):
             continue
-        try:
-            time.sleep(API_DELAY)
-            payload = _call_with_retry(
-                fetch_pr_conversation,
-                owner=owner,
-                repo=repo,
-                number=pr_number,
-            )
-            conversation = derive_pr_conversation_signals(payload or {}, datetime.now(UTC))
-        except Exception as e:
-            log(f"Error fetching conversation for PR #{pr_number}: {e}", node="indexer", level="DEBUG")
-            conversation = {}
-        pr_data["conversation"] = conversation
-        # Keep back-compat review_count (consumed by check_phase_risks).
-        if conversation:
-            pr_data["review_count"] = conversation.get("review_count", pr_data.get("review_count"))
+        _ground_pr_conversation(pr_data, owner, repo)
+
+
+def _enrich_attributed_prs(
+    prs_index: list[dict[str, Any]],
+    enhancements_prs: list[dict[str, Any]],
+    board_veps: dict[int, dict[str, Any]],
+    issues_index: list[dict[str, Any]],
+) -> None:
+    """Ground every open PR the finished index attributes to a VEP.
+
+    The per-listing enrichment passes run before the kubevirt search merge
+    adds PRs (and backfills their VEP references) and before reciprocity can
+    attribute a PR that carries no self-reference - those PRs would end up on
+    a VEP with no conversation and therefore no turn facts. Resolves
+    ownership over the assembled index with the shared assembly
+    (resolve_index_ownership, the same one fetch_veps uses) and grounds each
+    still-open attributed PR that has no "conversation" yet, never
+    re-fetching one an earlier pass already attempted (a failed fetch
+    records {} and the PR keeps no turn facts for the cycle).
+    """
+    ownership, proposal_ownership = resolve_index_ownership(
+        board_veps, issues_index, prs_index, enhancements_prs,
+    )
+
+    def _late(prs: list[dict[str, Any]], resolved: dict[int, tuple[int | None, bool]]) -> list[dict[str, Any]]:
+        return [
+            pr for pr in prs
+            if isinstance(pr, dict) and pr.get("state") == "open"
+            and resolved.get(pr.get("number"), (None, False))[0] is not None
+            and "conversation" not in pr
+        ]
+
+    late_impl = _late(prs_index, ownership)
+    late_proposal = _late(enhancements_prs, proposal_ownership)
+    log(f"Enriching conversation signals for {len(late_impl) + len(late_proposal)} "
+        f"PR(s) attributed after index assembly", node="indexer")
+    for pr_data in late_impl:
+        _ground_pr_conversation(pr_data, "kubevirt", "kubevirt")
+    for pr_data in late_proposal:
+        _ground_pr_conversation(pr_data, "kubevirt", "enhancements")
 
 
 def _get_api_delay() -> float:
@@ -866,59 +1280,6 @@ def index_release_schedule() -> dict[str, Any] | None:
     return None
 
 
-def _filter_by_date(items: list[dict[str, Any]], days: int = 365) -> list[dict[str, Any]]:
-    """Filter items to only include those from the last N days.
-    
-    IMPORTANT: Always includes open items regardless of date, as they may be active VEPs.
-    
-    Args:
-        items: List of items with 'created_at' or 'updated_at' fields, and optionally 'state'
-        days: Number of days to look back (default 365)
-    
-    Returns:
-        Filtered list of items (all open items + closed items from last N days)
-    """
-    cutoff_date = datetime.now(UTC) - timedelta(days=days)
-    filtered = []
-    
-    for item in items:
-        # Always include open items (they may be active VEPs without files yet)
-        state = item.get("state", "").lower()
-        if state == "open":
-            filtered.append(item)
-            continue
-        
-        # For closed items, apply date filter
-        # Try created_at first, then updated_at
-        date_str = item.get("created_at") or item.get("updated_at")
-        if not date_str:
-            # If no date, include it (better to include than exclude)
-            filtered.append(item)
-            continue
-        
-        # Parse date (could be ISO string, timestamp, etc.)
-        try:
-            if isinstance(date_str, str):
-                # Try ISO format
-                item_date = datetime.fromisoformat(date_str)
-            elif isinstance(date_str, (int, float)):
-                # Timestamp
-                item_date = datetime.fromtimestamp(date_str, tz=UTC)
-            else:
-                # Unknown format, include it
-                filtered.append(item)
-                continue
-            
-            # Compare dates (handle timezone-aware dates)
-            if item_date.replace(tzinfo=None) >= cutoff_date:
-                filtered.append(item)
-        except (ValueError, TypeError, AttributeError):
-            # If parsing fails, include it
-            filtered.append(item)
-    
-    return filtered
-
-
 def _is_vep_related(title: str, body: str, labels: list[str]) -> bool:
     """Classify an enhancements-repo issue as VEP-related (be inclusive).
 
@@ -979,6 +1340,10 @@ def _issue_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
     ]
     assignees = (node.get("assignees") or {}).get("nodes") or []
     body = node.get("body") or ""
+    # A sub-issue may sit under an issue of another repository, whose number
+    # means nothing here.
+    parent = node.get("parent") or {}
+    same_repo_parent = (parent.get("repository") or {}).get("nameWithOwner") == ENHANCEMENTS_REPO
     return {
         "number": node.get("number"),
         "title": node.get("title"),
@@ -992,6 +1357,7 @@ def _issue_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
         "body_preview": body[:500] if body else "",
         "assignee": assignees[0].get("login") if assignees and isinstance(assignees[0], dict) else None,
         "author": (node.get("author") or {}).get("login"),
+        "parent": parent.get("number") if same_repo_parent else None,
     }
 
 
@@ -1022,10 +1388,6 @@ def index_enhancements_issues(days_back: int | None = 365, completeness: list[st
                 completeness,
                 f"kubevirt/enhancements issues: indexed {len(issues)} of {total}",
             )
-        if days_back is not None:
-            original_count = len(issues)
-            issues = _filter_by_date(issues, days_back)
-            log(f"Filtered issues: {original_count} -> {len(issues)} (last {days_back} days)", node="indexer")
         vep_related_count = sum(1 for issue in issues if issue.get("is_vep_related", False))
         log(f"Indexed {len(issues)} issues via GraphQL listing ({vep_related_count} VEP-related)", node="indexer")
         return issues
@@ -1302,13 +1664,7 @@ def index_enhancements_issues(days_back: int | None = 365, completeness: list[st
                                     "assignee": assignee,  # Person assigned to the issue (primary owner)
                                     "author": author,  # Person who created/opened the issue (fallback owner)
                                 })
-                        
-                        # Filter by date if requested
-                        if days_back is not None:
-                            original_count = len(issues)
-                            issues = _filter_by_date(issues, days_back)
-                            log(f"Filtered issues: {original_count} -> {len(issues)} (last {days_back} days)", node="indexer")
-                        
+
                         # Count VEP-related issues
                         vep_related_count = sum(1 for issue in issues if issue.get("is_vep_related", False))
                         log(f"Parsed {len(issues)} issues from JSON string ({vep_related_count} VEP-related)", node="indexer")
@@ -1360,13 +1716,7 @@ def index_enhancements_issues(days_back: int | None = 365, completeness: list[st
                             "assignee": assignee,  # Person assigned to the issue (primary owner)
                             "author": author,  # Person who created/opened the issue (fallback owner)
                         })
-                
-                # Filter by date if requested
-                if days_back is not None:
-                    original_count = len(issues)
-                    issues = _filter_by_date(issues, days_back)
-                    log(f"Filtered issues: {original_count} -> {len(issues)} (last {days_back} days)", node="indexer")
-                
+
                 # Count VEP-related issues
                 vep_related_count = sum(1 for issue in issues if issue.get("is_vep_related", False))
                 log(f"Indexed {len(issues)} issues ({vep_related_count} VEP-related)", node="indexer")
@@ -1441,6 +1791,7 @@ def _enh_pr_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
         "html_url": node.get("url"),
         "created_at": node.get("createdAt"),
         "updated_at": node.get("updatedAt"),
+        "author": (node.get("author") or {}).get("login"),
         "vep_issue_number": candidates[0] if candidates else None,
         "vep_issue_candidates": candidates,
         "review_count": None,  # Populated by conversation enrichment for candidates
@@ -1450,7 +1801,7 @@ def _enh_pr_summary_from_graphql(node: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = True,
+def index_enhancements_prs(fetch_reviews: bool = True,
                            completeness: list[str] | None = None) -> list[dict[str, Any]]:
     """Index PRs in kubevirt/enhancements repository.
 
@@ -1462,7 +1813,6 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
     MCP listing remains as a fallback when GraphQL is unavailable.
 
     Args:
-        days_back: Only include PRs from last N days (None = all PRs)
         fetch_reviews: If True, ground reviewer sentiment for open + VEP-linked
             proposal PRs — the primary attention target during the design
             phase — via GraphQL (see _enrich_prs_with_conversation_signals).
@@ -1471,7 +1821,7 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
     Returns:
         List of PR summaries with VEP issue references
     """
-    log(f"Indexing PRs from kubevirt/enhancements (days_back={days_back}, fetch_reviews={fetch_reviews})", node="indexer")
+    log(f"Indexing PRs from kubevirt/enhancements (fetch_reviews={fetch_reviews})", node="indexer")
 
     graphql = fetch_repository_pull_requests("kubevirt", "enhancements")
     if graphql.get("totalCount") is not None:
@@ -1482,10 +1832,6 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                 completeness,
                 f"kubevirt/enhancements PRs: indexed {len(prs)} of {total}",
             )
-        if days_back is not None:
-            original_count = len(prs)
-            prs = _filter_by_date(prs, days_back)
-            log(f"Filtered enhancements PRs: {original_count} -> {len(prs)} (last {days_back} days)", node="indexer")
         if fetch_reviews:
             _enrich_prs_with_conversation_signals(prs, owner="kubevirt", repo="enhancements")
         vep_linked = [p for p in prs if p.get("vep_issue_number")]
@@ -1639,12 +1985,6 @@ def index_enhancements_prs(days_back: int | None = 365, fetch_reviews: bool = Tr
                         "is_draft": bool(pr.get("draft")),
                     })
 
-                # Filter by date if requested
-                if days_back is not None:
-                    original_count = len(prs)
-                    prs = _filter_by_date(prs, days_back)
-                    log(f"Filtered enhancements PRs: {original_count} -> {len(prs)} (last {days_back} days)", node="indexer")
-
                 # Ground reviewer sentiment for candidate proposal PRs (open + VEP-linked) —
                 # the primary attention target during the design phase. See
                 # _enrich_prs_with_conversation_signals for details.
@@ -1726,6 +2066,7 @@ def _search_kubevirt_prs_referencing_veps(completeness: list[str] | None = None)
                     "html_url": item.get("url", ""),
                     "created_at": item.get("createdAt"),
                     "updated_at": item.get("updatedAt"),
+                    "author": (item.get("author") or {}).get("login"),
                     "body_preview": body[:500] if body else "",
                     "vep_issue_number": vep_issue_num,
                     "vep_issue_candidates": candidates,
@@ -1751,12 +2092,11 @@ def _search_kubevirt_prs_referencing_veps(completeness: list[str] | None = None)
     return all_prs
 
 
-def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
+def index_kubevirt_prs(fetch_reviews: bool = True,
                        completeness: list[str] | None = None) -> list[dict[str, Any]]:
     """Index PRs in kubevirt/kubevirt repository.
 
     Args:
-        days_back: Only include PRs from last N days (None = all PRs)
         fetch_reviews: If True, ground reviewer sentiment for open + VEP-linked
             candidate PRs by fetching real review/comment/dismissal data via
             GraphQL and deriving structured signals (default: True)
@@ -1767,7 +2107,7 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
         conversation) for context. `conversation` is only populated for
         candidate PRs (open + vep_issue_number set) when fetch_reviews=True.
     """
-    log(f"Indexing PRs from kubevirt/kubevirt (days_back={days_back}, fetch_reviews={fetch_reviews})", node="indexer")
+    log(f"Indexing PRs from kubevirt/kubevirt (fetch_reviews={fetch_reviews})", node="indexer")
 
     try:
         tools = get_mcp_tools_by_name("github")
@@ -1905,12 +2245,6 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
                         }
                         prs.append(pr_data)
 
-                # Filter by date if requested
-                if days_back is not None:
-                    original_count = len(prs)
-                    prs = _filter_by_date(prs, days_back)
-                    log(f"Filtered PRs: {original_count} -> {len(prs)} (last {days_back} days)", node="indexer")
-
                 # Ground reviewer sentiment for candidate PRs only (open + VEP-linked)
                 # to bound API cost — NOT the full ~1200-PR index. See
                 # _enrich_prs_with_conversation_signals for details.
@@ -1939,11 +2273,13 @@ def index_kubevirt_prs(days_back: int | None = 365, fetch_reviews: bool = True,
 
 
 def fetch_pr_metadata_by_number(pr_numbers: list[int], owner: str = "kubevirt", repo: str = "kubevirt") -> dict[int, dict[str, Any]]:
-    """Fetch real state/merged_at/base_ref metadata for a small explicit set of PR numbers.
+    """Fetch real metadata plus PR-state signals for a small explicit set of PRs.
 
     Used to backfill metadata for impl PRs that are enumerated in a tracking
     issue but absent from the bulk-indexed prs_index (e.g. beyond the fetch
-    window), so cycle-scoping filters can still apply to them.
+    window), so cycle-scoping filters can still apply to them. Open widened
+    PRs also get the same conversation-derived state (whose turn, blockers,
+    draft) as indexed PRs, via the shared GraphQL fetch.
 
     Args:
         pr_numbers: Explicit list of PR numbers to fetch.
@@ -1951,8 +2287,9 @@ def fetch_pr_metadata_by_number(pr_numbers: list[int], owner: str = "kubevirt", 
         repo: Repo name (default "kubevirt").
 
     Returns:
-        Dict mapping pr_number -> {"state": str, "merged_at": str|None, "base_ref": str|None}.
-        PR numbers that fail to fetch are omitted from the result.
+        Dict mapping pr_number -> {"state": str, "merged_at": str|None,
+        "base_ref": str|None} plus "conversation", "labels" and "is_draft"
+        for open PRs. PR numbers that fail to fetch are omitted.
     """
     if not pr_numbers:
         return {}
@@ -2011,7 +2348,24 @@ def fetch_pr_metadata_by_number(pr_numbers: list[int], owner: str = "kubevirt", 
             base = pr_result.get("base")
             base_ref = pr_result.get("base_ref") or (base.get("ref") if isinstance(base, dict) else None)
 
-            result[pr_num] = {"state": state, "merged_at": merged_at, "base_ref": base_ref}
+            entry = {"state": state, "merged_at": merged_at, "base_ref": base_ref}
+            # Same PR-state fields as indexed PRs, for the open ones a cycle
+            # might actually judge (merged widened PRs only feed the cycle
+            # filter, and drafts cannot be merged).
+            if state == "open":
+                try:
+                    time.sleep(API_DELAY)
+                    payload = _call_with_retry(
+                        fetch_pr_conversation, owner=owner, repo=repo, number=pr_num,
+                    )
+                    entry["conversation"] = derive_pr_conversation_signals(
+                        payload or {}, datetime.now(UTC))
+                    entry["labels"] = entry["conversation"].get("labels", [])
+                    entry["is_draft"] = entry["conversation"].get("is_draft", False)
+                except Exception as e:
+                    log(f"Error fetching conversation for widened PR #{pr_num}: {e}",
+                        node="indexer", level="WARNING")
+            result[pr_num] = entry
         except Exception as e:
             log(f"Error fetching metadata for widened PR #{pr_num}: {e}", node="indexer", level="WARNING")
             continue
@@ -2691,150 +3045,6 @@ def index_project_board_items(version: str | None = None) -> dict[int, dict[str,
         return {}
 
 
-def index_vep_pr_mappings(prs_index: list[dict[str, Any]] | None = None) -> dict[str, list[dict[str, Any]]]:
-    """Pre-compute VEP number to PR mappings from kubevirt/kubevirt PRs.
-
-    When the PR title names specific VEPs, maps only to those (title is
-    authoritative). Falls back to body matches when the title has no VEP ref.
-
-    Args:
-        prs_index: Optional pre-fetched PRs list. If None, will be fetched.
-
-    Returns:
-        Dict mapping vep_number (e.g., "176") -> [list of matching PRs]
-    """
-    log("Computing VEP-to-PR mappings from kubevirt/kubevirt", node="indexer")
-
-    if prs_index is None:
-        prs_index = index_kubevirt_prs()
-
-    vep_pattern = re.compile(r'vep[-\s#]?(\d+)', re.IGNORECASE)
-    mappings: dict[str, list[dict[str, Any]]] = {}
-
-    for pr in prs_index:
-        if not isinstance(pr, dict):
-            continue
-        # Skip raw_data entries
-        if "raw_data" in pr:
-            continue
-
-        title = pr.get("title", "") or ""
-        body = pr.get("body_preview", "") or pr.get("body", "") or ""
-
-        title_matches = set(vep_pattern.findall(title))
-        body_matches = set(vep_pattern.findall(body))
-
-        # Title is authoritative: if it names VEPs, ignore body-only mentions
-        matches = title_matches if title_matches else body_matches
-
-        pr_data = {
-            "number": pr.get("number"),
-            "title": pr.get("title"),
-            "state": pr.get("state"),
-            "merged": pr.get("merged", False),
-            "merged_at": pr.get("merged_at"),
-            "url": pr.get("html_url") or pr.get("url"),
-            "labels": pr.get("labels", []),
-            "created_at": pr.get("created_at"),
-            "updated_at": pr.get("updated_at"),
-            "base_ref": pr.get("base_ref"),
-        }
-
-        for vep_num in matches:
-            if vep_num not in mappings:
-                mappings[vep_num] = []
-            mappings[vep_num].append(pr_data)
-
-    total_prs = sum(len(prs) for prs in mappings.values())
-    log(f"Mapped {total_prs} PRs to {len(mappings)} VEPs", node="indexer")
-    return mappings
-
-
-def index_approved_vep_prs(prs_index: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """Index PRs with 'approved-vep' label from kubevirt/kubevirt.
-
-    These are PRs that implement approved VEPs. Per vladikr's approach,
-    monitoring these helps identify lingering implementation PRs.
-
-    Also detects mismatched PRs: those with 'approved-vep' label but no
-    VEP reference in title/body (indicates labeling error).
-
-    Args:
-        prs_index: Optional pre-fetched PRs list. If None, will be fetched.
-
-    Returns:
-        List of PRs with approved-vep label, enriched with staleness and mismatch info.
-    """
-    log("Indexing 'approved-vep' labeled PRs", node="indexer")
-
-    if prs_index is None:
-        prs_index = index_kubevirt_prs()
-
-    approved_vep_prs = []
-    now = datetime.now(UTC)
-
-    # Pattern to detect VEP references (e.g., "VEP-123", "vep 123", "VEP#123")
-    vep_pattern = re.compile(r'vep[-\s#]?(\d+)', re.IGNORECASE)
-
-    for pr in prs_index:
-        if not isinstance(pr, dict):
-            continue
-        # Skip raw_data entries
-        if "raw_data" in pr:
-            continue
-
-        labels = pr.get("labels", [])
-        # Handle both string labels and dict labels
-        label_names = []
-        for label in labels:
-            if isinstance(label, str):
-                label_names.append(label.lower())
-            elif isinstance(label, dict):
-                label_names.append(label.get("name", "").lower())
-
-        if "approved-vep" in label_names:
-            # Calculate staleness
-            updated_at = pr.get("updated_at")
-            days_since_update = None
-            if updated_at:
-                try:
-                    if isinstance(updated_at, str):
-                        updated_dt = datetime.fromisoformat(updated_at)
-                        # Make naive for comparison
-                        updated_dt = updated_dt.replace(tzinfo=None)
-                    else:
-                        updated_dt = updated_at
-                    days_since_update = (now - updated_dt).days
-                except (ValueError, TypeError):
-                    pass
-
-            # Check for VEP reference in title and body
-            title = pr.get("title", "")
-            body = pr.get("body", "")
-            text_to_search = f"{title} {body}"
-            vep_matches = vep_pattern.findall(text_to_search)
-            has_vep_reference = len(vep_matches) > 0
-
-            approved_vep_prs.append({
-                "number": pr.get("number"),
-                "title": pr.get("title"),
-                "state": pr.get("state"),
-                "url": pr.get("html_url") or pr.get("url"),
-                "labels": labels,
-                "updated_at": updated_at,
-                "days_since_update": days_since_update,
-                "is_open": pr.get("state") == "open",
-                "has_vep_reference": has_vep_reference,
-                "is_mismatched": not has_vep_reference,  # Label exists but no VEP ref
-                "matched_vep_numbers": vep_matches if has_vep_reference else [],
-            })
-
-    # Count mismatched for logging
-    mismatched_count = sum(1 for pr in approved_vep_prs if pr.get("is_mismatched"))
-    log(f"Found {len(approved_vep_prs)} PRs with 'approved-vep' label ({mismatched_count} mismatched)", node="indexer")
-    return approved_vep_prs
-
-
 def _load_cached_index(cache_file: Path, max_age_minutes: int = 60) -> dict[str, Any] | None:
     """Load cached indexed context if it exists and is fresh.
     
@@ -2962,6 +3172,8 @@ def compute_release_phase(release_info: dict) -> tuple[str, dict[str, str | None
     Parses the schedule_content markdown to find key dates:
     - Enhancement Freeze (EF)
     - Code Freeze (CF)
+    - Code Thaw (the end of the freeze window, when merging rules return
+      to normal)
     - Release date
 
     Returns:
@@ -2979,6 +3191,7 @@ def compute_release_phase(release_info: dict) -> tuple[str, dict[str, str | None
     dates = {
         "enhancement_freeze": None,
         "code_freeze": None,
+        "code_thaw": None,
         "ga": None,
     }
     earliest_schedule_date = None
@@ -3019,6 +3232,17 @@ def compute_release_phase(release_info: dict) -> tuple[str, dict[str, str | None
         if not dates["code_freeze"] and any(pattern in line_lower for pattern in code_freeze_patterns):
             dates["code_freeze"] = date_obj
             log(f"Matched Code Freeze: {date_obj} on line: {line_clean[:100]}", node="indexer", level="DEBUG")
+
+        # Match code thaw (the end of the freeze window - merging rules
+        # return to normal) with fallback patterns
+        code_thaw_patterns = [
+            "kubevirt code thaw",
+            "code thaw",
+            "code_thaw"
+        ]
+        if not dates["code_thaw"] and any(pattern in line_lower for pattern in code_thaw_patterns):
+            dates["code_thaw"] = date_obj
+            log(f"Matched Code Thaw: {date_obj} on line: {line_clean[:100]}", node="indexer", level="DEBUG")
 
         # Match GA/release with multiple patterns (fallback mechanism)
         ga_patterns = [
@@ -3118,61 +3342,6 @@ def compute_phase_detail(
     log(f"Phase detail computed: {detail}", node="indexer")
     return detail
 
-def compute_veps_missing_prs(
-    project_board_items: dict[int, dict[str, Any]],
-    vep_to_pr_mappings: dict[str, list[dict[str, Any]]]
-) -> list[dict[str, Any]]:
-    """Find tracked VEPs that have no implementation PRs.
-
-    VEPs with status "Tracked" or "At risk" should have implementation PRs.
-    This function identifies VEPs on the project board that are missing PRs.
-
-    Prioritizes board data (impl_prs from issue body/fields) over label-based
-    VEP-to-PR mappings for more accurate tracking.
-
-    Args:
-        project_board_items: Dict mapping issue number to board item data
-            (includes impl_prs field if parsed from board)
-        vep_to_pr_mappings: Dict mapping VEP number (string) to list of PRs
-            (from label-based matching as fallback)
-
-    Returns:
-        List of VEPs that are tracked but have no implementation PRs
-    """
-    missing = []
-    for issue_num, item in project_board_items.items():
-        if not isinstance(item, dict):
-            continue
-
-        fields = item.get("fields", {})
-        status = fields.get("Status", "")
-
-        # Only check VEPs that are actively tracked
-        if status in ["Tracked", "At risk"]:
-            # Check board data first (impl_prs from issue body/fields)
-            board_impl_prs = item.get("impl_prs", [])
-            has_impl_prs = len(board_impl_prs) > 0
-
-            # Fallback to label-based mappings if no board data
-            if not has_impl_prs:
-                vep_num = str(issue_num)
-                label_prs = vep_to_pr_mappings.get(vep_num, [])
-                has_impl_prs = len(label_prs) > 0
-
-            # VEP is missing PRs if neither source has any
-            if not has_impl_prs:
-                missing.append({
-                    "issue_number": issue_num,
-                    "title": item.get("title"),
-                    "status": status,
-                    "url": item.get("url"),
-                    "priority": fields.get("Priority"),
-                })
-
-    log(f"Found {len(missing)} tracked VEPs without implementation PRs", node="indexer")
-    return missing
-
-
 def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: int = 60) -> dict[str, Any]:
     """Create a comprehensive indexed context for VEP discovery.
     
@@ -3181,8 +3350,8 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     re-indexing on every run.
     
     Args:
-        days_back: Only include issues/PRs from last N days (None = all items)
-                   Default 365 days to avoid overwhelming context
+        days_back: Only include issues from last N days (None = all issues).
+                   PR listings are never date-filtered. Default 365 days.
         cache_max_age_minutes: Maximum age of cache in minutes before regenerating (default: 60)
     
     Returns:
@@ -3193,8 +3362,6 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
         - prs_index: List of PRs in kubevirt repo
         - vep_files_index: List of VEP files in veps/ directory
         - board_veps: VEPs from GitHub Project V2 board with all fields
-        - vep_to_pr_mappings: Pre-computed VEP number to implementation PR mappings
-        - approved_vep_prs: PRs with 'approved-vep' label
         - index_completeness: INDEX_INCOMPLETE signals, empty when every listing is complete
     """
     # Try to load from cache first
@@ -3215,30 +3382,12 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     release_info = index_release_schedule()
     release_version = release_info.get("current_release") if release_info else None
 
-    # Compute PR lookback: ~30 days before enhancement freeze (start of dev cycle)
-    # This covers the full development window without fetching years of old PRs
-    pr_days_back = 365  # Default: 1 year
-    if release_info:
-        deadlines = release_info.get("release_deadlines", {})
-        ef_str = deadlines.get("enhancement_freeze")
-        if ef_str:
-            try:
-                ef_date = datetime.fromisoformat(ef_str)
-                if ef_date.tzinfo is None:
-                    ef_date = ef_date.replace(tzinfo=UTC)
-                days_since_ef = (datetime.now(UTC) - ef_date).days
-                # 30 days before EF + time since EF
-                pr_days_back = max(days_since_ef + 30, 90)  # At least 90 days
-                log(f"PR lookback: {pr_days_back} days (EF was {days_since_ef} days ago)", node="indexer")
-            except (ValueError, AttributeError):
-                pass
-
     # Collected by the fetchers below: a short listing (fewer items than the
     # API's own total) must surface as an INDEX_INCOMPLETE warning and one
     # general alert, not silently shrink the index the analysis trusts.
     index_completeness: list[str] = []
 
-    prs_index = index_kubevirt_prs(days_back=pr_days_back, completeness=index_completeness)
+    prs_index = index_kubevirt_prs(completeness=index_completeness)
 
     # Also search for kubevirt PRs referencing VEP issues via GitHub search API
     # list_pull_requests may not return full PR bodies, so search is more reliable
@@ -3273,12 +3422,17 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
 
     # Get ALL enhancements PRs (proposal PRs can be very old - VEPs exist for years)
     # Don't filter by date for proposal PRs
-    enhancements_prs = index_enhancements_prs(days_back=None, completeness=index_completeness)
+    enhancements_prs = index_enhancements_prs(completeness=index_completeness)
 
-    # Fetch project board items and VEP-to-PR mappings (needed for compute_veps_missing_prs)
+    # Fetch project board items
     project_board_items = index_project_board_items(version=release_version)
-    vep_to_pr_mappings = index_vep_pr_mappings(prs_index=prs_index)
     issues_index = index_enhancements_issues(days_back=days_back, completeness=index_completeness)
+
+    # Enrichment must cover every open PR the finished index attributes: the
+    # per-listing passes ran before the search merge and before reciprocity
+    # attribution, so PRs that only became attributable now would otherwise
+    # carry no turn facts (see _enrich_attributed_prs).
+    _enrich_attributed_prs(prs_index, enhancements_prs, project_board_items, issues_index)
 
     indexed_context = {
         "release_info": release_info,
@@ -3290,12 +3444,6 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
         "vep_files_index": index_vep_files(),
         # Board data with impl_prs (source-of-truth for targeted VEPs)
         "board_veps": project_board_items,
-        # Pre-computed VEP-to-PR mappings
-        "vep_to_pr_mappings": vep_to_pr_mappings,
-        # PRs with approved-vep label
-        "approved_vep_prs": index_approved_vep_prs(prs_index=prs_index),
-        # VEPs that are tracked but have no implementation PRs
-        "veps_missing_prs": compute_veps_missing_prs(project_board_items, vep_to_pr_mappings),
         # INDEX_INCOMPLETE signals from the fetchers (empty when complete)
         "index_completeness": index_completeness,
         "indexed_at": datetime.now(UTC).isoformat(),
@@ -3343,14 +3491,11 @@ def create_indexed_context(days_back: int | None = 365, cache_max_age_minutes: i
     enhancements_prs_count = len(indexed_context["enhancements_prs"])
     vep_files_count = len(indexed_context["vep_files_index"])
     board_items_count = len(indexed_context["board_veps"])
-    vep_pr_mappings_count = len(indexed_context["vep_to_pr_mappings"])
-    approved_vep_prs_count = len(indexed_context["approved_vep_prs"])
-    veps_missing_prs_count = len(indexed_context["veps_missing_prs"])
     phase = indexed_context["release_phase"]
     deadlines = indexed_context["release_deadlines"]
 
     log(f"Indexed context created: release={release}, readme={readme_available}, issues={issues_count}, prs={prs_count}, enhancements_prs={enhancements_prs_count}, vep_files={vep_files_count}, phase={phase}, deadlines={deadlines}", node="indexer")
-    log(f"  - Project board items: {board_items_count}, VEP-to-PR mappings: {vep_pr_mappings_count}, approved-vep PRs: {approved_vep_prs_count}, VEPs missing PRs: {veps_missing_prs_count}", node="indexer")
+    log(f"  - Project board items: {board_items_count}", node="indexer")
 
     # Diagnostic: log issues excluded as non-VEP related
     all_issues = indexed_context["issues_index"]

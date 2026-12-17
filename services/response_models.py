@@ -19,10 +19,13 @@ class AttentionLevel(str, Enum):
 
 
 class Staleness(BaseModel):
-    """Grounded staleness signal, derived from PR conversation data when available."""
+    """Grounded staleness signal, derived from PR conversation data when available.
+
+    Days since the last human activity only - whether that many days of
+    silence is alarming is phase- and turn-dependent, so no fixed threshold
+    flag is stored (the code-computed waiting_on facts carry that judgment).
+    """
     days_since_human_activity: int | None = None
-    is_stale: bool = False
-    stale_reason: str | None = None
 
 
 class AttentionReason(BaseModel):
@@ -31,12 +34,28 @@ class AttentionReason(BaseModel):
     text: str
 
 
+class LevelMove(BaseModel):
+    """A one-level LLM adjustment of the code-computed attention level.
+
+    `applied` records whether the move survived the hysteresis check (a
+    move repeats across two runs on an unchanged computed level before it
+    takes effect), so flip-flopping never reaches the board.
+    """
+    direction: int  # +1 escalates, -1 de-escalates
+    reason_code: Literal["CONTESTED", "STAGE_GAP", "IMPL_BLOCKED", "UNRESOLVED", "PROGRESSING", "SETTLED"]
+    applied: bool
+
+
 class VEPAttention(BaseModel):
     """Attention contract for a single VEP - stored under vep.analysis["attention"].
 
     `analysis` itself stays an untyped dict (to avoid rippling a typed field
     through fetch/merge nodes); this model is used to validate/coerce the
     "attention" sub-object after the LLM call (or when built deterministically).
+    The level itself is computed in code (services.urgency); the LLM returns
+    `level_move_reason` when it moves the level one step, and the stored
+    `computed_level`/`level_move` fields carry the anchor and the (possibly
+    hysteresis-held) move for change detection and move counting.
     """
     attention_level: AttentionLevel
     attention_reasons: list[AttentionReason] = Field(default_factory=list)
@@ -45,6 +64,17 @@ class VEPAttention(BaseModel):
     suggested_action: str | None = None  # "<role> to <action>", the board comment's "Next:" line
     staleness: Staleness = Field(default_factory=Staleness)
     phase: str
+    # Reason code the LLM must give when its attention_level differs from
+    # the computed level by one step (ignored when the levels match).
+    level_move_reason: Literal["CONTESTED", "STAGE_GAP", "IMPL_BLOCKED", "UNRESOLVED",
+                               "PROGRESSING", "SETTLED"] | None = None
+    # The deterministic anchor and the counted move (code-owned fields).
+    computed_level: AttentionLevel | None = None
+    level_move: LevelMove | None = None
+    # Who wrote health_summary + suggested_action (code-owned): the LLM, the
+    # LLM's rewrite after a failed validation, or the "(auto)" code template
+    # (services.comment_contract).
+    comment_source: Literal["llm", "llm_retry", "auto"] | None = None
 
 
 class CheckResponse(BaseModel):
@@ -76,6 +106,18 @@ class VEPAttentionUpdate(BaseModel):
     """
     tracking_issue_id: int
     attention: VEPAttention
+
+
+class CommentRewrite(BaseModel):
+    """A rewritten board comment for one VEP whose comment failed validation."""
+    tracking_issue_id: int
+    health_summary: str
+    suggested_action: str
+
+
+class CommentRewriteResponse(BaseModel):
+    """Response model for the one batched board-comment rewrite call."""
+    comments: list[CommentRewrite] = Field(default_factory=list)
 
 
 class AnalyzeAttentionResponse(BaseModel):
