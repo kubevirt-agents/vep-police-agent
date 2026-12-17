@@ -184,8 +184,11 @@ def test_tracker_linking_another_veps_proposal(monkeypatch):
         board={
             10: _board_item("VEP 10: Support GPU DRA devices in KubeVirt",
                             f"**Enhancement link**: {ENH}/pull/11\n"),
+            # A Status keeps 174 a cycle member; the relation under test is
+            # its body link, not its membership.
             174: _board_item("VEP 174: HostDevicesWithDRA",
-                             f"**Enhancement link**:\n\n- alpha1: {ENH}/pull/11\n- alpha2: TBD\n"),
+                             f"**Enhancement link**:\n\n- alpha1: {ENH}/pull/11\n- alpha2: TBD\n",
+                             status="Proposed for consideration"),
         },
         proposals=[_proposal(
             11, "add design for supporting DRA devices in KubeVirt",
@@ -262,8 +265,9 @@ def _precision_cases():
     return [
         pytest.param(  # tracker 294 is titled with VEP 293's number
             _context(board={
-                293: _board_item("VEP 293: Extend Hot Plug APIs"),
-                294: _board_item("VEP 293: Experimental Migration Options", "Primary contact (assignee):"),
+                293: _board_item("VEP 293: Extend Hot Plug APIs", status="Proposed for consideration"),
+                294: _board_item("VEP 293: Experimental Migration Options", "Primary contact (assignee):",
+                                 status="Proposed for consideration"),
             }), (294, 293), id="tracker-title-typo"),
         pytest.param(  # enh#490 is VEP 489's proposal, its title says 389
             _context(board={389: _board_item("VEP 389: Disk serials"), 489: _board_item("VEP 489: Disk serials")},
@@ -295,25 +299,27 @@ def _precision_cases():
                                           + " ".join(f"#{n}" for n in many))]),
             (many[0], many[1]), id="list-of-all-veps"),
         pytest.param(  # a discussion issue, not a VEP, lists VEPs
-            _context(board={424211: _board_item("VEP 424211: Item")},
+            _context(board={424211: _board_item("VEP 424211: Item", status="Proposed for consideration")},
                      issues=[_issue(424210, "How should we handle the remaining open design proposals?",
                                     "See #424211.", labels=["lifecycle/rotten"])]),
             (424211, 424210), id="non-vep-issue"),
         pytest.param(  # "VEP" in the title without a number is not a tracker
-            _context(board={424261: _board_item("VEP 424261: Item")},
+            _context(board={424261: _board_item("VEP 424261: Item", status="Proposed for consideration")},
                      issues=[_issue(424263, "Improve VEP process documentation",
                                     "See #424261.", labels=["lifecycle/rotten"])]),
             (424261, 424263), id="vep-word-without-number"),
         pytest.param(  # issue 415 is VEP 210's phase work item, titled with 210's number
-            _context(board={210: _board_item("VEP 210: CentOS Stream 10 Support")},
+            _context(board={210: _board_item("VEP 210: CentOS Stream 10 Support",
+                                             status="Proposed for consideration")},
                      issues=[_issue(415, "VEP #210: Beta (v1.11) - validate dual host/container matrix",
                                     "VEP #210 maintains both EL9 and EL10 userspace container builds.",
                                     labels=[])]),
             (210, 415), id="work-item-of-another-vep"),
         pytest.param(  # template instructions are HTML comments
             _context(board={424221: _board_item("VEP 424221: Item",
-                                                "<!-- For example, depends on #424222 -->"),
-                            424222: _board_item("VEP 424222: Item")}),
+                                                "<!-- For example, depends on #424222 -->",
+                                                status="Proposed for consideration"),
+                            424222: _board_item("VEP 424222: Item", status="Proposed for consideration")}),
             (424221, 424222), id="template-comment"),
         pytest.param(  # a sweep over every VEP directory is housekeeping
             _context(board={n: _board_item(f"VEP {n}: Item") for n in many[:4]},
@@ -354,8 +360,9 @@ def test_sub_issue_parent_read_from_the_issue_listing(monkeypatch):
 
     assert {i["number"]: i["parent"] for i in issues} == {424241: None, 424242: 424241, 424243: None}
 
-    context = _context(board={424241: _board_item("VEP 424241: Umbrella"),
-                              424242: _board_item("VEP 424242: Child")}, issues=issues)
+    context = _context(board={424241: _board_item("VEP 424241: Umbrella", status="Proposed for consideration"),
+                              424242: _board_item("VEP 424242: Child", status="Proposed for consideration")},
+                       issues=issues)
     related = _related(monkeypatch, context)
 
     assert related[424242][424241].evidence == [
@@ -383,7 +390,8 @@ def test_off_board_tracker_admission(monkeypatch, issue):
     """An off-board issue is a tracker only when its title names its own
     number or it carries the tracker label - either way a real tracker the
     board missed still relates."""
-    context = _context(board={210: _board_item("VEP 210: CentOS Stream 10 Support")},
+    context = _context(board={210: _board_item("VEP 210: CentOS Stream 10 Support",
+                                               status="Proposed for consideration")},
                        issues=[issue])
 
     related = _related(monkeypatch, context)

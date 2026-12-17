@@ -879,6 +879,30 @@ def _filter_veps(discovered_veps: list, vep_filter: list[str]) -> list:
     return kept
 
 
+def _drop_veps_without_cycle_membership(discovered_veps: list, index_complete: bool) -> list:
+    """Drop board items with no Status and no current-cycle VEP PR.
+
+    Such an item was never triaged into this release and shows no design
+    work: the agent stops tracking it. Skipped on an incomplete index,
+    whose missing open proposals would drop real VEPs (the same wrong-facts
+    producer the hygiene checks skip for).
+    """
+    if not index_complete:
+        log("Membership drop skipped: the index is incomplete", node="fetch_veps")
+        return discovered_veps
+    kept, dropped = [], []
+    for vep in discovered_veps:
+        if vep.current_milestone.status == "unset" and not vep.enhancement_prs:
+            dropped.append(vep)
+        else:
+            kept.append(vep)
+    if dropped:
+        names = ", ".join(vep.name for vep in dropped)
+        log(f"Membership drop: {len(dropped)} board item(s) with no Status and no "
+            f"VEP PR this cycle: {names}", node="fetch_veps")
+    return kept
+
+
 def _create_vep_from_board_item(
     issue_number: int,
     board_vep: dict[str, Any],
@@ -1388,8 +1412,16 @@ def fetch_veps_node(state: VEPState) -> Any:
     # ---- Board hygiene (human fields, digest only) ----
     # Computed here, where this cycle's index completeness is known.
     board_hygiene = board_hygiene_digest(discovered_veps, current_release,
-                                         index_complete=not index_alerts)
+                                         index_complete=not index_alerts,
+                                         release_phase=indexed_context.get("release_phase"))
     log(f"Board hygiene: {len(board_hygiene)} digest line(s)", node="fetch_veps")
+    for line in board_hygiene:
+        log(f"  {line}", node="fetch_veps")
+
+    # ---- Membership drop ----
+    # After the digest, so dropped items keep their triage ask in it.
+    discovered_veps = _drop_veps_without_cycle_membership(discovered_veps,
+                                                          index_complete=not index_alerts)
 
     # Thread the previous cycle's level memory onto the rebuilt VEPs.
     _carry_previous_attention(existing_veps, discovered_veps)

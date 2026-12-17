@@ -71,7 +71,7 @@ def _proposal(number, vep, title, state="open", merged_at=None):
     }
 
 
-def _fetch(monkeypatch, items, enhancements_prs=(), completeness=()):
+def _fetch(monkeypatch, items, enhancements_prs=(), completeness=(), release_phase=None):
     context = {
         "current_release": "v1.11",
         "board_veps": {int(item["url"].rsplit("/", 1)[1]): item for item in items},
@@ -82,6 +82,7 @@ def _fetch(monkeypatch, items, enhancements_prs=(), completeness=()):
         "release_deadlines": {},
         "cycle_start_date": "2026-10-21",
         "index_completeness": list(completeness),
+        "release_phase": release_phase,
     }
     monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
                         lambda cache_max_age_minutes=60: context)
@@ -162,6 +163,37 @@ def _fetch(monkeypatch, items, enhancements_prs=(), completeness=()):
 ])
 def test_each_finding_is_one_role_form_digest_line(monkeypatch, items, enhancements_prs, expected):
     result = _fetch(monkeypatch, items, enhancements_prs)
+    assert result.get("board_hygiene") == expected
+
+
+@pytest.mark.parametrize("release_phase, enhancements_prs, expected", [
+    pytest.param(
+        "design",
+        [_proposal(424314, 424214, "VEP 424214: target beta for v1.11")],
+        [("VEP 424214: release team to check Status Tracked (no VEP PR merged "
+          "this cycle, enhancements#424314 open)")],
+        id="Tracked, nothing merged, design phase"),
+    pytest.param(
+        "design",
+        [],
+        [("VEP 424214: release team to check Status Tracked (no VEP PR merged this cycle)")],
+        id="Tracked, no enhancement PRs at all, design phase"),
+    pytest.param(
+        "design",
+        [_proposal(424314, 424214, "VEP 424214: target beta for v1.11",
+                   state="merged", merged_at="2026-11-26T10:00:00Z")],
+        [],
+        id="Tracked, design merged this cycle"),
+    pytest.param(
+        "development",
+        [_proposal(424314, 424214, "VEP 424214: target beta for v1.11")],
+        [],
+        id="Tracked, nothing merged, outside design"),
+])
+def test_tracked_without_a_merged_design_is_asked_only_in_design(
+        monkeypatch, release_phase, enhancements_prs, expected):
+    result = _fetch(monkeypatch, [_item(424214, fields=CLEAN)],
+                    enhancements_prs, release_phase=release_phase)
     assert result.get("board_hygiene") == expected
 
 

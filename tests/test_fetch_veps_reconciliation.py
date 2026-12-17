@@ -10,6 +10,8 @@ alert/board summary table already used, so each PR resolves to exactly one
 owning VEP.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 import nodes.fetch_veps as fetch_veps_module
@@ -33,7 +35,7 @@ def _issue(number, title, body):
     }
 
 
-def _board_item(title, impl_pr_numbers, body=None):
+def _board_item(title, impl_pr_numbers, body=None, status="Tracked"):
     return {
         "title": title,
         "state": "open",
@@ -42,7 +44,7 @@ def _board_item(title, impl_pr_numbers, body=None):
             {"number": n, "url": f"https://github.com/kubevirt/kubevirt/pull/{n}"}
             for n in impl_pr_numbers
         ],
-        "fields": {"Status": "Tracked"},
+        "fields": {"Status": status},
         "assignees": [],
         "labels": [],
     }
@@ -343,3 +345,61 @@ def test_previous_attention_threaded_onto_rebuilt_veps():
     assert rebuilt[1].analysis["previous_attention"] == {"computed_level": "ok", "level_move": None}
     assert rebuilt[2].analysis == {}
     assert rebuilt[3].analysis == {}
+
+
+# --- Membership drop ---------------------------------------------------------
+
+def _drop_candidate(vep_id, status, enhancement_states=()):
+    """A minimal VEP carrying only the fields the membership drop reads."""
+    return SimpleNamespace(
+        tracking_issue_id=vep_id,
+        name=f"vep-{vep_id:04d}",
+        current_milestone=SimpleNamespace(status=status),
+        enhancement_prs=[SimpleNamespace(state=state) for state in enhancement_states],
+    )
+
+
+@pytest.mark.parametrize("status, enhancement_states, dropped", [
+    pytest.param("unset", [], True, id="no Status and no VEP PR"),
+    pytest.param("unset", ["open"], False, id="open VEP PR"),
+    pytest.param("unset", ["merged"], False, id="merged VEP PR"),
+    pytest.param("Tracked", [], False, id="a Status"),
+])
+def test_membership_drop_table(status, enhancement_states, dropped):
+    vep = _drop_candidate(7040, status, enhancement_states)
+
+    kept = fetch_veps_module._drop_veps_without_cycle_membership([vep], True)
+
+    assert (vep in kept) is not dropped
+
+
+def test_membership_drop_skipped_on_incomplete_index():
+    vep = _drop_candidate(7041, "unset", [])
+
+    kept = fetch_veps_module._drop_veps_without_cycle_membership([vep], False)
+
+    assert kept == [vep]
+
+
+def test_unrecognized_status_counts_as_unset_for_the_drop(monkeypatch):
+    """A Status string the release workflow does not define normalizes to
+    unset at discovery, so the item is dropped like an empty one - while its
+    triage ask still reaches the hygiene digest."""
+    def _context():
+        return {
+            "current_release": "v1.10",
+            "board_veps": {7042: _board_item("VEP 7042: Foo", [], status="Bogus")},
+            "issues_index": [],
+            "vep_files_index": [],
+            "enhancements_prs": [],
+            "prs_index": [],
+        }
+
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: _context())
+    result = fetch_veps_module.fetch_veps_node({})
+
+    assert 7042 not in {vep.tracking_issue_id for vep in result["veps"]}
+    assert result["board_hygiene"] == [
+        ("VEP 7042: owner to confirm v1.10 or drop it (no owner statement, "
+         "committed Status or body target names this release)")]

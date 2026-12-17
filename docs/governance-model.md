@@ -90,6 +90,11 @@ labels on the tracking issue and an outdated board Status never make a VEP
 needs-attention on their own. The scope table caps the verdict before the
 phase playbook applies: when a row matches, its level is the ceiling.
 
+During the design phase a Tracked item with no VEP PR merged this cycle
+carries a board hygiene ask for the release team to check that Status (after
+VEP Freeze the missed design is the freeze policy's violation, not a
+board-field mismatch).
+
 Each VEP arrives with a code-computed `scope`, derived in this precedence:
 the owner's statement in the tracker comments, then the board Status, then
 the tracker body's stage targets.
@@ -193,8 +198,11 @@ exceptions). Flag violations as attention items:
   implementation. A proposal PR the tracker lists owns the PR only when
   nothing competing declares it.
 - The **current-cycle project board is the cycle oracle**: a VEP is in-scope
-  iff it is on the board with a live Status (not Removed / Complete) and is not
-  next-cycle-only. Ignore next-cycle VEPs entirely.
+  iff it is on the board with a live Status (not Removed / Complete) or a
+  current-cycle VEP PR, and is not next-cycle-only. A board item with no
+  Status and no current-cycle VEP PR is dropped from the agent's state; its
+  triage ask still reaches the board hygiene digest, the release team's
+  cleanup channel. Ignore next-cycle VEPs entirely.
 - Open PR referencing an in-scope VEP = current-cycle candidate **regardless of
   age** (staleness is an attention signal, not an exclusion). A merged impl PR
   belongs to the previous release when it is on the previous release branch by

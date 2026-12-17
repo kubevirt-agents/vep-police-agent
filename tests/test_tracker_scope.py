@@ -376,6 +376,19 @@ def _fetch(monkeypatch, board_veps, issues=(), prs=(), enhancements_prs=()):
     return {vep.tracking_issue_id: vep for vep in veps}
 
 
+def _open_proposal(vep):
+    """A current-cycle proposal PR: a board item with no Status stays a
+    cycle member only with one (fetch drops the rest)."""
+    number = 420000 + vep
+    url = f"https://github.com/kubevirt/enhancements/pull/{number}"
+    return {
+        "number": number, "title": f"VEP {vep}: design", "state": "open",
+        "merged": False, "merged_at": None, "url": url, "html_url": url,
+        "created_at": TS, "updated_at": TS, "vep_issue_number": vep,
+        "conversation": {},
+    }
+
+
 # --- Board query and parsing -------------------------------------------------
 
 def test_board_query_fetches_comments_assignees_author_labels():
@@ -1025,7 +1038,8 @@ def test_fetch_veps_computes_scope_and_ping_end_to_end(monkeypatch):
         10: _board_item(10, "VEP 10", COMMENTS_10, assignees=("alaypatel07",)),
     }
     veps = _fetch(monkeypatch, board, issues=[
-        _issue(192, "awels"), _issue(362, "keinsword"), _issue(10, "alaypatel07")])
+        _issue(192, "awels"), _issue(362, "keinsword"), _issue(10, "alaypatel07")],
+        enhancements_prs=[_open_proposal(192), _open_proposal(362), _open_proposal(10)])
 
     v192 = veps[192]
     assert v192.scope == "out"
@@ -1048,7 +1062,8 @@ def test_fetch_veps_computes_scope_and_ping_end_to_end(monkeypatch):
 
 def test_fetch_veps_target_stage_from_owner_statement(monkeypatch):
     board = {321: _board_item(321, "VEP 321", COMMENTS_321, assignees=("noamasu",))}
-    veps = _fetch(monkeypatch, board, issues=[_issue(321, "noamasu")])
+    veps = _fetch(monkeypatch, board, issues=[_issue(321, "noamasu")],
+                  enhancements_prs=[_open_proposal(321)])
     assert veps[321].scope == "committed"
     assert veps[321].resolved_target_stage == "Beta"
 
@@ -1058,7 +1073,8 @@ def test_fetch_veps_handles_board_items_without_comments(monkeypatch):
     item = _board_item(207, "VEP 207", [])
     item.pop("comments")
     board = {207: item}
-    veps = _fetch(monkeypatch, board, issues=[_issue(207, "ksimon1")])
+    veps = _fetch(monkeypatch, board, issues=[_issue(207, "ksimon1")],
+                  enhancements_prs=[_open_proposal(207)])
     assert veps[207].owner_statements == []
     assert veps[207].scope == "undeclared"
 
@@ -1068,7 +1084,7 @@ def test_fetch_veps_board_only_vep_uses_board_labels_and_author(monkeypatch):
     item = _board_item(266, "VEP 266", [], assignees=())
     item["labels"] = ["sig/network"]
     item["author"] = "fossedihelm"
-    veps = _fetch(monkeypatch, {266: item})
+    veps = _fetch(monkeypatch, {266: item}, enhancements_prs=[_open_proposal(266)])
     vep = veps[266]
     assert vep.owning_sig == "network"
     assert vep.owner == "fossedihelm"
