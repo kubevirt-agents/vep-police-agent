@@ -10,7 +10,11 @@ alert/board summary table already used, so each PR resolves to exactly one
 owning VEP.
 """
 
+import pytest
+
 import nodes.fetch_veps as fetch_veps_module
+import services.graphql_client as graphql_module
+import services.indexer as indexer_module
 
 TS = "2026-01-01T00:00:00+00:00"
 
@@ -29,9 +33,11 @@ def _issue(number, title, body):
     }
 
 
-def _board_item(title, impl_pr_numbers):
+def _board_item(title, impl_pr_numbers, body=None):
     return {
         "title": title,
+        "state": "open",
+        "body": body,
         "impl_prs": [
             {"number": n, "url": f"https://github.com/kubevirt/kubevirt/pull/{n}"}
             for n in impl_pr_numbers
@@ -94,3 +100,175 @@ def test_impl_pr_attributed_to_single_vep(monkeypatch):
 
     assert {pr.number for pr in vep_25.implementation_prs} == {18750}
     assert {pr.number for pr in vep_416.implementation_prs} == set()
+
+
+@pytest.mark.parametrize("board_key", [int, str], ids=["int-keys", "str-keys"])
+def test_reconciliation_tracker_body_comes_from_the_board_query(monkeypatch, board_key):
+    """Reconciliation reads tracker bodies from the board query, with the
+    issue index as fallback. When the issue index has lost an entry (the
+    historical "No issue found" case), the board body must still drive
+    ownership: a PR enumerated by two board VEPs with no self-ref stays
+    unassigned (ambiguous) instead of being quietly awarded to the one VEP
+    whose issue-index body happened to survive. Board keys arrive as int in
+    memory and as str after a JSON index-cache round-trip - both must work.
+    """
+    def _context():
+        return {
+            "current_release": "v1.10",
+            # Both board bodies enumerate the PR.
+            "board_veps": {
+                board_key(25): _board_item("VEP 25: Foo", [18750], body="Impl PRs: https://github.com/kubevirt/kubevirt/pull/18750"),
+                board_key(416): _board_item("VEP 25.2: Bar", [18750], body="Impl PRs: https://github.com/kubevirt/kubevirt/pull/18750"),
+            },
+            # The issue index lost 416's entry; only 25's body enumerates.
+            "issues_index": [
+                _issue(25, "VEP 25: Foo", "https://github.com/kubevirt/kubevirt/pull/18750"),
+            ],
+            "vep_files_index": [],
+            "enhancements_prs": [],
+            "prs_index": [_pr(18750, vep_issue_number=None)],
+            "vep_to_pr_mappings": {},
+        }
+
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: _context())
+
+    result = fetch_veps_module.fetch_veps_node({})
+
+    vep_25 = _by_tracking_id(result["veps"], 25)
+    vep_416 = _by_tracking_id(result["veps"], 416)
+
+    # Ambiguous enumeration with no self-ref: assigned to neither VEP.
+    assert {pr.number for pr in vep_25.implementation_prs} == set()
+    assert {pr.number for pr in vep_416.implementation_prs} == set()
+
+
+def _pr_with_candidates(number, vep_issue_number, candidates):
+    pr = _pr(number, vep_issue_number)
+    pr["vep_issue_candidates"] = candidates
+    return pr
+
+
+def _board_index(monkeypatch, tracker_id, title, body):
+    """Run the real board indexing over one tracker body, GraphQL faked."""
+    item = {
+        "item_id": "PVTI_item",
+        "title": title,
+        "url": f"https://github.com/kubevirt/enhancements/issues/{tracker_id}",
+        "state": "OPEN",
+        "body": body,
+        "fields": {"Status": "Tracked"},
+    }
+    monkeypatch.setattr(indexer_module, "_find_active_release_project", lambda version: 23)
+    monkeypatch.setattr(graphql_module, "get_veps_from_project_board",
+                        lambda project_number: {tracker_id: item})
+    return indexer_module.index_project_board_items("v1.11")
+
+
+def test_post_ga_cleanup_pr_not_added_to_state(monkeypatch):
+    """Real VEP 118 / kubevirt/kubevirt#18715: the tracker lists the PR only
+    under a "Post GA ... remove:" line. The board-side impl-PR parse is
+    section-aware, so the PR never enters the VEP's state."""
+    body = (
+        "* [] Post GA ()\n"
+        "    * [] Once it is safe remove all noop init containers and old workaround code.\n"
+        "    * remove: https://github.com/kubevirt/kubevirt/pull/18715\n"
+    )
+    board_veps = _board_index(monkeypatch, 118, "VEP 118: Foo", body)
+    # The legacy keyword parse would have picked #18715 out of the remove line.
+    assert [p["number"] for p in board_veps[118]["impl_prs"]] == []
+
+    def _context():
+        return {
+            "current_release": "v1.10",
+            "board_veps": board_veps,
+            "issues_index": [_issue(118, "VEP 118: Foo", body)],
+            "vep_files_index": [],
+            "enhancements_prs": [],
+            "prs_index": [_pr(18715, vep_issue_number=None)],
+            "vep_to_pr_mappings": {},
+        }
+
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: _context())
+    result = fetch_veps_module.fetch_veps_node({})
+    vep_118 = _by_tracking_id(result["veps"], 118)
+    assert {pr.number for pr in vep_118.implementation_prs} == set()
+
+
+def test_off_board_declaring_pr_dropped_from_state(monkeypatch):
+    """Real VEP 371 / kubevirt/kubevirt#18727: the PR declares tracker 349 (a
+    real issue, not on this board) while board tracker 371 lists it. The PR
+    is related to 371, never owned by it, so reconciliation drops it."""
+
+    def _context():
+        return {
+            "current_release": "v1.10",
+            "board_veps": {
+                371: _board_item(
+                    "VEP 371: Bar", [18727],
+                    body="Code PRs: https://github.com/kubevirt/kubevirt/pull/18727"),
+            },
+            "issues_index": [
+                _issue(371, "VEP 371: Bar",
+                       "Code PRs: https://github.com/kubevirt/kubevirt/pull/18727"),
+                _issue(349, "VEP 349: Other", "no PRs"),
+            ],
+            "vep_files_index": [],
+            "enhancements_prs": [],
+            "prs_index": [_pr_with_candidates(18727, 349, [349])],
+            "vep_to_pr_mappings": {},
+        }
+
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: _context())
+    result = fetch_veps_module.fetch_veps_node({})
+    vep_371 = _by_tracking_id(result["veps"], 371)
+    assert {pr.number for pr in vep_371.implementation_prs} == set()
+
+
+def test_tracker_listed_proposal_pr_added_to_state(monkeypatch):
+    """Real VEP 416 / enh#527: the proposal PR declares nothing, the tracker
+    lists it under its Alpha VEP PRs. The state's enhancement_prs must agree
+    with the summary table: 416 gets 527, and the pre-cycle merged 417 does
+    not reach the state (it is not a current-cycle proposal)."""
+
+    def _context():
+        return {
+            "current_release": "v1.10",
+            "cycle_start_date": "2026-06-24",
+            "board_veps": {
+                416: _board_item(
+                    "VEP 416: Bar", [],
+                    body=(
+                        "* [X] Alpha\n"
+                        "  * [X] VEP PRs:\n"
+                        "    * https://github.com/kubevirt/enhancements/pull/417\n"
+                        "    * https://github.com/kubevirt/enhancements/pull/527\n"
+                    )),
+            },
+            "issues_index": [
+                _issue(416, "VEP 416: Bar",
+                       "* [X] Alpha\n  * [X] VEP PRs:\n"
+                       "    * https://github.com/kubevirt/enhancements/pull/417\n"
+                       "    * https://github.com/kubevirt/enhancements/pull/527\n"),
+            ],
+            "vep_files_index": [],
+            "enhancements_prs": [
+                {"number": 527, "vep_issue_number": None, "state": "open",
+                 "merged_at": None, "url": "https://github.com/kubevirt/enhancements/pull/527",
+                 "title": "Update VEP target version"},
+                {"number": 417, "vep_issue_number": None, "state": "closed",
+                 "merged_at": "2026-01-02T00:00:00Z",
+                 "url": "https://github.com/kubevirt/enhancements/pull/417",
+                 "title": "Auto provision backup PVCs"},
+            ],
+            "prs_index": [],
+            "vep_to_pr_mappings": {},
+        }
+
+    monkeypatch.setattr(fetch_veps_module, "create_indexed_context",
+                        lambda cache_max_age_minutes=60: _context())
+    result = fetch_veps_module.fetch_veps_node({})
+    vep_416 = _by_tracking_id(result["veps"], 416)
+    assert {pr.number for pr in vep_416.enhancement_prs} == {527}

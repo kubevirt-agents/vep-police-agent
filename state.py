@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.messages import BaseMessage
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 
 def merge_dict_reducer(x: dict[str, Any], y: dict[str, Any]) -> dict[str, Any]:
@@ -47,27 +47,24 @@ class VEPMilestone(BaseModel):
     """VEP milestone tracking information for a specific release.
     
     Tracks the VEP's status in the release cycle, promotion phase, exception status,
-    and whether all code PRs have been merged.
+    and whether all code PRs have been merged. Status, promotion phase and target
+    stage come from the human-set board fields - "unset" / "unknown" mean the
+    field is empty on the board.
     """
     version: str  # Release version this milestone is for (e.g., "v1.8")
-    status: Literal['Proposed for consideration', 'Tracked', 'Unchanged', 'Removed from Milestone', 'Exception Required', 'At risk', 'Complete']
-    promotion_phase: Literal['Net New','Remaining','Graduating','Deprecation']
+    status: Literal['Proposed for consideration', 'Tracked', 'Unchanged', 'Removed from Milestone', 'Exception Required', 'At risk', 'Complete', 'unset']
+    promotion_phase: Literal['Net New','Remaining','Graduating','Deprecation', 'unknown']
     exception_phase: Literal['Accepted', 'Pending', 'Rejected', 'Completed', 'None']
-    target_stage: Literal['Alpha', 'Beta', 'Stable', 'Deprecation/Removal']
+    target_stage: Literal['Alpha', 'Beta', 'Stable', 'Deprecation/Removal', 'unknown']
     all_code_prs_merged: bool  # Whether all implementation PRs are merged
 
 class VEPCompliance(BaseModel):
-    """Compliance check results for a VEP.
-    
-    All checks must pass for a VEP to be considered compliant with the process.
-    These flags are checked by the compliance monitoring node.
-    """
-    template_complete: bool  # VEP document follows template structure
-    all_sigs_signed_off: bool  # All 3 SIGs (compute, network, storage) have LGTM
-    vep_merged: bool  # VEP PR is merged in kubevirt/enhancements
-    prs_linked: bool  # Related PRs are linked in tracking issue
-    docs_pr_created: bool  # Documentation PR exists
-    labels_valid: bool  # Has required SIG and target release labels
+    """Compliance facts measured for a VEP at discovery time."""
+    # State caches written before the tracker_closed rename store the same
+    # fact as "vep_merged" - accept both so old caches still load.
+    tracker_closed: bool = Field(validation_alias=AliasChoices("tracker_closed", "vep_merged"))  # Tracking issue is closed
+    prs_linked: bool  # Tracking issue body or a human board field links an impl PR
+    labels_valid: bool  # Tracking issue has a known SIG label
 
 class VEPActivity(BaseModel):
     """Activity metrics for monitoring VEP progress.
@@ -77,6 +74,32 @@ class VEPActivity(BaseModel):
     last_activity: datetime  # Last update time (from issue/PR updates)
     days_since_update: int  # Days since last activity
     review_lag_days: int | None = None  # Days since last review (None if no reviews)
+
+class VEPComment(BaseModel):
+    """A human comment on a VEP tracking issue.
+
+    Owner intent (committing to or declining a release, naming a target
+    stage) often lives only in these comments, so they are kept as quoted
+    facts for the analysis. Bots and slash-command-only comments are
+    filtered out before they get here.
+    """
+    author: str | None  # Login of the commenter; None for deleted accounts
+    created_at: datetime
+    body: str
+
+class VEPPing(BaseModel):
+    """A pending ask to the VEP owner on the tracking issue.
+
+    A comment by a release-team member or enhancements approver that
+    @-mentions the owner (an assignee or the issue author), with no later
+    human comment by anyone the ask mentions or any assignee. Slash
+    commands, bot comments and label changes do not answer it. Proposal-PR
+    authors are not matched yet: the PR index carries no author field.
+    """
+    asked_by: str  # Login of the asker
+    asked_at: datetime
+    days_unanswered: int
+    mentions: list[str] = []  # Owner logins the ask @-mentions
 
 class PRInfo(BaseModel):
     """Structured PR information with core fields we monitor.
@@ -91,14 +114,8 @@ class PRInfo(BaseModel):
     created_at: datetime
     updated_at: datetime
     author: str
-    merged: bool = False
     merged_at: datetime | None = None
 
-    # Review status - these are what we actually check for compliance
-    has_lgtm: bool = False  # Has "LGTM" comment from approver
-    has_approve: bool = False  # Has GitHub approval
-    on_hold: bool = False  # Marked as on hold
-    review_count: int = 0  # Number of reviews
     # GitHub label names (e.g. "do-not-merge/hold", "lifecycle/rotten",
     # "needs-rebase"). Populated for implementation PRs from the PRs index -
     # blocking labels feed the "implementation is demonstrably blocked" guard.
@@ -168,7 +185,7 @@ class VEPInfo(BaseModel):
     """
     # Required core fields
     tracking_issue_id: int  # GitHub issue number that tracks this VEP
-    name: str  # VEP identifier (e.g., "vep-1234")
+    name: str  # "vep-" + zero-padded tracking issue number (e.g., "vep-0525")
     title: str  # VEP title
     owner: str  # GitHub username of VEP owner
     owning_sig: str  # Primary SIG: "compute", "network", or "storage"
@@ -188,6 +205,21 @@ class VEPInfo(BaseModel):
 
     # Raw context data fetched by monitoring nodes (NOT analyzed - just raw data)
     context: VEPContext = Field(default_factory=VEPContext)
+
+    # Tracker-scope signals, computed in code at discovery time (owner
+    # statement beats board Status beats tracker body). "unset" scope /
+    # None target stage mean the signals were not computed (e.g. a VEP
+    # restored from an older state cache).
+    scope: Literal['out', 'committed', 'declared', 'undeclared', 'unset'] = 'unset'
+    scope_evidence: str | None = None  # Why the scope was derived, one line
+    resolved_target_stage: Literal['Alpha', 'Beta', 'Stable', 'Deprecation/Removal', 'unknown'] | None = None
+    owner_statements: list[VEPComment] = []  # Human comments on the tracking issue
+    pending_ping: VEPPing | None = None  # Unanswered ask to the owner, if any
+    owner_silent: bool = False  # Pending ask unanswered past the silence threshold
+    # Attention ceiling for a silent owner: "needs_attention" only inside the
+    # three-weeks-before-a-freeze window, else "watch". None when not silent.
+    owner_silent_band: Literal['watch', 'needs_attention'] | None = None
+
 
     # Flexible extensions - structure varies, so Dict allows flexibility
     target_release: str | None = None  # Target release version (e.g., "v1.8")

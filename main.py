@@ -545,6 +545,10 @@ def main():
                     "name": r["vep_name"],
                     "proposal_prs": sorted(p["number"] for p in r["proposal_prs"]),
                     "impl_prs": sorted(p["number"] for p in r["impl_prs"]),
+                    # kubevirt PRs the tracker links but does not own
+                    # (post-GA cleanup, disclaimed related work, child-VEP
+                    # lists, other trackers' PRs)
+                    "related_impl_prs": sorted(p["number"] for p in r.get("related_impl_prs", [])),
                 }
                 for r in sorted(rows, key=lambda r: r["vep_number"])
             ],

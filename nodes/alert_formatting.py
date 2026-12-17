@@ -7,13 +7,17 @@ Provides utilities to build per-VEP summary tables with:
 - Status comments from the VEP's attention assessment
 """
 
-import re
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from typing import Any
 
-from services.attribution import resolve_impl_pr_ownership
+from services.attribution import (
+    resolve_impl_pr_ownership,
+    resolve_proposal_pr_ownership,
+    split_enumerated_impl_prs,
+)
 from services.indexer import create_indexed_context
+from services.release_membership import release_boundary
 from services.utils import log
 
 
@@ -71,8 +75,8 @@ def get_urgency_level(vep: Any) -> tuple[str, str]:
 def status_comment(vep: Any) -> str:
     """Render a board/table status comment from a VEP's attention assessment.
 
-    Format: "<health_summary> - <top reason>" with a trailing "[STALE]" marker
-    when the VEP's staleness signal is set. Falls back gracefully when
+    Format: "<health_summary> - <top reason>", then "Next: <role> to <action>."
+    when the assessment has a suggested_action. Falls back gracefully when
     analysis/attention data is missing.
     """
     if not hasattr(vep, 'analysis') or not vep.analysis:
@@ -90,9 +94,10 @@ def status_comment(vep: Any) -> str:
         if top_reason and top_reason not in comment:
             comment = f"{comment} - {top_reason}"
 
-    staleness = attention.get("staleness") or {}
-    if staleness.get("is_stale"):
-        comment += " [STALE]"
+    # The LLM writes the action as a sentence with its own trailing period.
+    action = (attention.get("suggested_action") or "").strip().rstrip(".")
+    if action:
+        comment = f"{comment} Next: {action}."
 
     return comment
 
@@ -101,6 +106,7 @@ def build_vep_summary_table(
     veps: list[Any],
     indexed_context: dict[str, Any] | None = None,
     pr_metadata_fetcher: Callable[[list[int]], dict[int, dict[str, Any]]] | None = None,
+    proposal_pr_metadata_fetcher: Callable[[list[int]], dict[int, dict[str, Any]]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build per-VEP summary table data.
 
@@ -111,6 +117,9 @@ def build_vep_summary_table(
             merged_at, base_ref) of impl PRs enumerated in a tracking issue but
             absent from prs_index ("widened" PRs). Defaults to
             services.indexer.fetch_pr_metadata_by_number. Injectable for tests.
+        proposal_pr_metadata_fetcher: Same for proposal PRs enumerated in a
+            tracking issue but absent from the enhancements index. Defaults to
+            fetch_pr_metadata_by_number against kubevirt/enhancements.
 
     Returns:
         List of dicts with table row data:
@@ -120,6 +129,9 @@ def build_vep_summary_table(
             "title": str,
             "proposal_prs": [{"number": int, "url": str}],
             "impl_prs": [{"number": int, "url": str}],
+            "related_impl_prs": [{"number": int, "url": str}] (kubevirt PRs the
+                tracker links but does not own: cross-referenced or owned by
+                another tracker),
             "urgency": str (RED/YELLOW/GREEN),
             "urgency_color": str,
             "status_comment": str (from the VEP's attention health_summary/reasons),
@@ -140,6 +152,12 @@ def build_vep_summary_table(
         if isinstance(pr, dict) and pr.get("number"):
             prs_by_number[pr["number"]] = pr
 
+    # Release membership for the impl-PR cycle filter below: git ancestry
+    # (previous release's branch point plus pre-GA backports), falling back to
+    # the previous Code Freeze when the branch point is unknown
+    # (services.release_membership). Proposal PRs stay on the Code Freeze date.
+    boundary = release_boundary(indexed_context)
+
     # Build a lookup from issue number to issue data
     issues_by_number = {}
     for issue in issues_index:
@@ -152,15 +170,32 @@ def build_vep_summary_table(
     # the PR's self-declared tracking issue and the tracking issue's own
     # enumerated PR list; resolve_impl_pr_ownership (shared with fetch_veps)
     # reconciles them (a reciprocated link wins on conflict). Computed once so
-    # each PR lands on a single VEP.
+    # each PR lands on a single VEP. Tracker bodies come from the board query
+    # (the reliable transport, same content as the issue) with the issue
+    # index as fallback. Board keys may be int (in-memory) or str (after a
+    # JSON cache round-trip), so look up both, as the other board readers do.
+    board_veps = indexed_context.get("board_veps", {})
     issue_bodies_by_id: dict[int, str] = {}
     for vep in veps:
+        board_vep = board_veps.get(vep.tracking_issue_id) or board_veps.get(str(vep.tracking_issue_id))
+        board_body = (board_vep or {}).get("body")
         issue = issues_by_number.get(vep.tracking_issue_id)
-        issue_bodies_by_id[vep.tracking_issue_id] = (
-            (issue.get("body") or issue.get("body_preview") or "") if issue else ""
-        )
+        issue_body = (issue.get("body") or issue.get("body_preview") or "") if issue else ""
+        issue_bodies_by_id[vep.tracking_issue_id] = board_body or issue_body
+
+    # The tracker issues that exist, from the issue index plus the board: a
+    # reference naming one of these is a declaration, anything else (e.g. a
+    # kubevirt PR number) is not. Board keys may be int or str (cache
+    # round-trip).
+    known_issue_numbers: set[int] = set(issues_by_number.keys())
+    for key in board_veps:
+        try:
+            known_issue_numbers.add(int(key))
+        except (TypeError, ValueError):
+            continue
 
     pr_self_refs: dict[int, int | None] = {}
+    pr_candidates: dict[int, list[int]] = {}
     kubevirt_impl_prs_by_number: dict[int, dict[str, Any]] = {}
     for pr in kubevirt_prs:
         if not isinstance(pr, dict):
@@ -172,9 +207,29 @@ def build_vep_summary_table(
         if "enhancements" in pr_url:
             continue  # proposal PR, never an implementation PR
         pr_self_refs[pr_num] = pr.get("vep_issue_number")
+        if pr.get("vep_issue_candidates"):
+            pr_candidates[pr_num] = pr["vep_issue_candidates"]
         kubevirt_impl_prs_by_number[pr_num] = pr
 
-    ownership = resolve_impl_pr_ownership(issue_bodies_by_id, pr_self_refs)
+    ownership = resolve_impl_pr_ownership(
+        issue_bodies_by_id, pr_self_refs,
+        known_issues=known_issue_numbers, pr_candidates=pr_candidates,
+    )
+
+    # Cross-referenced impl PRs per tracker: PRs the tracker links that the
+    # ownership resolution does not place on it - listed under Post GA
+    # cleanup, disclaimed as related work, in child-VEP lists, or owned by a
+    # different tracker. The tracker's own previous-release PRs are NOT
+    # related (they are its work, just not this cycle's): ownership, not the
+    # cycle-filtered display list, decides.
+    related_impl_by_vep: dict[int, set[int]] = {}
+    for vep in veps:
+        listed, cross_referenced = split_enumerated_impl_prs(issue_bodies_by_id.get(vep.tracking_issue_id, ""))
+        related_impl_by_vep[vep.tracking_issue_id] = {
+            pr_num
+            for pr_num in listed | cross_referenced
+            if ownership.get(pr_num, (None, False))[0] != vep.tracking_issue_id
+        }
 
     impl_by_vep: dict[int, list[dict[str, Any]]] = {}
     for pr_num, pr in kubevirt_impl_prs_by_number.items():
@@ -238,31 +293,78 @@ def build_vep_summary_table(
                 "_base_ref": m.get("base_ref"),
             })
 
+    # ---- Proposal-PR ownership (same reciprocity model as impl PRs) ----
+    # The PR's own tracking-issue reference and the tracker's enumerated
+    # proposal-PR list reconcile exactly like impl PRs: both sides matching
+    # wins, the PR's own declaration beats a foreign listing, and a tracker
+    # listing with nothing competing owns a PR that declares nothing (an
+    # unfilled template whose only link is the tracker's own list).
+    enh_self_refs: dict[int, int | None] = {}
+    enh_candidates: dict[int, list[int]] = {}
+    for pr in enhancements_prs:
+        if not isinstance(pr, dict) or not pr.get("number"):
+            continue
+        enh_self_refs[pr["number"]] = pr.get("vep_issue_number")
+        if pr.get("vep_issue_candidates"):
+            enh_candidates[pr["number"]] = pr["vep_issue_candidates"]
+    proposal_ownership = resolve_proposal_pr_ownership(
+        issue_bodies_by_id, enh_self_refs,
+        known_issues=known_issue_numbers, pr_candidates=enh_candidates,
+    )
+
+    proposal_by_vep: dict[int, list[dict[str, Any]]] = {}
+    for pr_num, (owner, _conflict) in proposal_ownership.items():
+        if owner is None:
+            continue
+        enh_pr = enhancements_by_number.get(pr_num)
+        if enh_pr is None:
+            continue  # not indexed: widened below with fetched metadata
+        proposal_by_vep.setdefault(owner, []).append({
+            "number": pr_num,
+            "url": f"https://github.com/kubevirt/enhancements/pull/{pr_num}",
+            "_state": enh_pr.get("state"),
+            "_merged_at": enh_pr.get("merged_at"),
+        })
+
+    # Widen: tracker-listed proposal PRs absent from the enhancements index
+    # (a short listing) get their metadata fetched so the same cycle filter
+    # applies to them.
+    widened_proposals = [
+        (pr_num, owner)
+        for pr_num, (owner, _conflict) in proposal_ownership.items()
+        if owner is not None and pr_num not in enhancements_by_number
+    ]
+    if widened_proposals:
+        prop_fetcher = proposal_pr_metadata_fetcher
+        if prop_fetcher is None:
+            from services.indexer import fetch_pr_metadata_by_number
+
+            def _fetch_proposal_meta(nums: list[int]) -> dict[int, dict[str, Any]]:
+                return fetch_pr_metadata_by_number(nums, owner="kubevirt", repo="enhancements")
+
+            prop_fetcher = _fetch_proposal_meta
+        prop_meta = prop_fetcher(sorted({pr_num for pr_num, _ in widened_proposals}))
+        for pr_num, owner in widened_proposals:
+            m = prop_meta.get(pr_num, {})
+            proposal_by_vep.setdefault(owner, []).append({
+                "number": pr_num,
+                "url": f"https://github.com/kubevirt/enhancements/pull/{pr_num}",
+                "_state": m.get("state"),
+                "_merged_at": m.get("merged_at"),
+            })
+
     table_rows = []
 
     for vep in veps:
-        # Proposal PRs: attribute strictly by the PR's own tracking-issue
-        # reference (one PR -> one VEP). vep_issue_number is set at index time
-        # by the hardened extractor; title / issue-body scanning is not used.
-        proposal_pr_numbers = {
-            pr.get("number")
-            for pr in enhancements_prs
-            if pr.get("vep_issue_number") == vep.tracking_issue_id and pr.get("number")
-        }
+        # Proposal PRs from the precomputed one-PR-one-VEP ownership map.
+        proposal_prs = [dict(p) for p in proposal_by_vep.get(vep.tracking_issue_id, [])]
+        proposal_prs = sorted(proposal_prs, key=lambda p: p["number"])
 
-        # Build proposal PRs list with URLs and state/merged_at for filtering
-        proposal_prs = []
-        for pr_num in sorted(proposal_pr_numbers):
-            enh_pr = enhancements_by_number.get(pr_num, {})
-            state = enh_pr.get("state", "")
-            merged_at = enh_pr.get("merged_at")
-            if state == "closed" and not merged_at:
-                continue
-            proposal_prs.append({
-                "number": pr_num,
-                "url": f"https://github.com/kubevirt/enhancements/pull/{pr_num}",
-                "_merged_at": merged_at,
-            })
+        # Drop closed-unmerged proposal PRs (abandoned/superseded)
+        proposal_prs = [
+            p for p in proposal_prs
+            if not ((p.get("_state") or "").lower() == "closed" and not p.get("_merged_at"))
+        ]
 
         # Filter out proposal PRs merged before the current release cycle
         cycle_start_date_str = indexed_context.get("cycle_start_date")
@@ -332,13 +434,13 @@ def build_vep_summary_table(
                 node="alert_formatting")
 
         # Cycle-window filter. Open PRs are current-cycle candidates regardless
-        # of age. A merged PR belongs to the cycle its merge date falls in: a PR
-        # merged on or before the previous release's Code Freeze (== cycle_start)
-        # is previous-cycle work. A PR we cannot verify as open or as merged
-        # in-window is dropped rather than left stale on the board.
-        cycle_start_date = indexed_context.get("cycle_start_date")
-        if cycle_start_date:
-            cycle_start = date.fromisoformat(cycle_start_date)
+        # of age. A merged PR is previous-release work when it is on the
+        # previous release branch by ancestry: merged to main at or before the
+        # branch point, or backported to the branch before that release's GA
+        # (services.release_membership.ReleaseBoundary.is_previous). A PR we
+        # cannot verify as open or as merged in-window is dropped rather than
+        # left stale on the board.
+        if boundary is not None:
             before_count = len(impl_prs)
             filtered = []
             for p in impl_prs:
@@ -353,76 +455,29 @@ def build_vep_summary_table(
                 if state == "open":
                     filtered.append(p)
                     continue
-                merged_date = _to_merged_date(merged_at)
-                if merged_date is not None and merged_date > cycle_start:
+                if _to_merged_date(merged_at) is not None and not boundary.is_previous(
+                    p["number"], merged_at
+                ):
                     filtered.append(p)
                     continue
                 impl_pr_numbers.discard(p["number"])
             impl_prs = filtered
             removed = before_count - len(impl_prs)
             if removed:
-                log(f"VEP {vep.name}: filtered {removed} out-of-cycle impl PR(s) "
-                    f"(cycle start: {cycle_start_date})",
+                log(f"VEP {vep.name}: filtered {removed} previous-release impl PR(s) "
+                    f"(boundary: {boundary.cutoff.isoformat()})",
                     node="alert_formatting")
-
-        # Filter out borderline impl PRs that were backported to the previous release.
-        # PRs merged early in the cycle (before midpoint of cycle_start to EF) that
-        # have cherry-picks targeting the previous release branch are previous-cycle
-        # work that happened to land during the transition period.
-        ef_date_str = indexed_context.get("release_deadlines", {}).get("enhancement_freeze")
-        current_release = indexed_context.get("current_release", "")
-        if cycle_start_date and ef_date_str and current_release:
-            cycle_start_d = date.fromisoformat(cycle_start_date) if isinstance(cycle_start_date, str) else cycle_start_date
-            ef_date_clean = ef_date_str.split('T')[0] if 'T' in ef_date_str else ef_date_str
-            ef_date_d = date.fromisoformat(ef_date_clean) if isinstance(ef_date_str, str) else ef_date_str
-            midpoint = cycle_start_d + (ef_date_d - cycle_start_d) / 2
-            # Derive previous release branch name (e.g., "v1.9" -> "release-1.8")
-            ver_match = re.match(r'v?(\d+)\.(\d+)', current_release)
-            if ver_match:
-                major, minor = int(ver_match.group(1)), int(ver_match.group(2))
-                prev_branch = f"release-{major}.{minor - 1}"
-                # Build set of PR numbers that have backports to previous release
-                backported_prs = set()
-                for pr in kubevirt_prs:
-                    if not isinstance(pr, dict):
-                        continue
-                    if pr.get("base_ref") == prev_branch:
-                        body = pr.get("body_preview", "") or pr.get("body", "") or ""
-                        title = pr.get("title", "") or ""
-                        # Cherry-pick PRs reference original via "Cherry pick of #NNNNN" or "#NNNNN" in title
-                        refs = re.findall(r'(?:#|/pull/)(\d+)', f"{title} {body}")
-                        for ref in refs:
-                            backported_prs.add(int(ref))
-                # Filter impl PRs merged in the borderline window that were backported
-                before_count = len(impl_prs)
-                filtered = []
-                for p in impl_prs:
-                    merged_at = p.get("_merged_at")
-                    if not merged_at:
-                        pr_idx = prs_by_number.get(p["number"])
-                        if pr_idx:
-                            merged_at = pr_idx.get("merged_at")
-                    if merged_at and p["number"] in backported_prs:
-                        try:
-                            if isinstance(merged_at, str):
-                                merged_date = date.fromisoformat(merged_at.replace('Z', '+00:00').split('T')[0] if 'T' in merged_at else merged_at)
-                            else:
-                                merged_date = merged_at.date() if hasattr(merged_at, 'date') else merged_at
-                            if merged_date <= midpoint:
-                                impl_pr_numbers.discard(p["number"])
-                                continue
-                        except (ValueError, TypeError):
-                            pass
-                    filtered.append(p)
-                impl_prs = filtered
-                removed = before_count - len(impl_prs)
-                if removed:
-                    log(f"VEP {vep.name}: filtered {removed} backported borderline impl PR(s) "
-                        f"(merged before {midpoint}, backported to {prev_branch})",
-                        node="alert_formatting")
 
         # Strip internal fields before output
         impl_prs = [{"number": p["number"], "url": p["url"]} for p in impl_prs]
+
+        # Related impl PRs: PRs the tracker links but the ownership
+        # resolution does not place on it (cross-referenced or owned by
+        # another tracker).
+        related_impl_prs = [
+            {"number": pr_num, "url": f"https://github.com/kubevirt/kubevirt/pull/{pr_num}"}
+            for pr_num in sorted(related_impl_by_vep.get(vep.tracking_issue_id, set()))
+        ]
 
         # Get urgency level
         urgency, urgency_color = get_urgency_level(vep)
@@ -433,6 +488,7 @@ def build_vep_summary_table(
             "title": vep.title[:50] if vep.title else "",  # Truncate for readability
             "proposal_prs": proposal_prs,
             "impl_prs": impl_prs,
+            "related_impl_prs": related_impl_prs,
             "urgency": urgency,
             "urgency_color": urgency_color,
             "status_comment": status_comment(vep),
@@ -515,6 +571,16 @@ def format_pr_links_urls(prs: list[dict[str, Any]]) -> str:
         return "-"
 
     return ", ".join(pr["url"] for pr in prs)
+
+
+def board_field_values(row: dict[str, Any]) -> dict[str, str]:
+    """The four agent-owned project board field values for a summary table row."""
+    return {
+        "Agent Urgency": row.get("urgency", ""),
+        "Agent Comment": row.get("status_comment", ""),
+        "Proposal PRs": format_pr_links_urls(row.get("proposal_prs", [])),
+        "Impl PRs": format_pr_links_urls(row.get("impl_prs", [])),
+    }
 
 
 def build_markdown_table(table_rows: list[dict[str, Any]]) -> str:

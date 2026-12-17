@@ -10,7 +10,8 @@ No LLM involved - pure data mapping and GraphQL.
 from datetime import UTC, datetime
 from typing import Any
 
-from nodes.alert_formatting import format_pr_links_urls
+from config.config import AGENT_BOARD_FIELDS
+from nodes.alert_formatting import board_field_values
 from services.graphql_client import (
     clear_project_item_fields,
     get_project_field_metadata,
@@ -76,8 +77,13 @@ def update_project_board_node(state: VEPState) -> Any:
         last_check_times["update_project_board"] = datetime.now(UTC)
         return {"last_check_times": last_check_times}
 
-    # Resolve the project board number from the current release version
-    current_release = state.get("current_release")
+    # Resolve the board from the same indexed context the board items were
+    # read from, so the write always targets the release that was read: the
+    # item ids below belong to that board, and a stale state.current_release
+    # must not redirect writes to the previous release's board.
+    index_cache_minutes = state.get("index_cache_minutes", 60)
+    indexed_context = create_indexed_context(cache_max_age_minutes=index_cache_minutes)
+    current_release = indexed_context.get("current_release") or state.get("current_release")
     board_number = _resolve_board_number(current_release)
     if board_number is None:
         log(f"Cannot resolve project board for release '{current_release}', skipping board update",
@@ -97,7 +103,7 @@ def update_project_board_node(state: VEPState) -> Any:
     fields_meta = metadata["fields"]
 
     # Verify the expected fields exist on the board
-    expected_fields = ["Agent Urgency", "Agent Comment", "Proposal PRs", "Impl PRs"]
+    expected_fields = list(AGENT_BOARD_FIELDS)
     missing = [f for f in expected_fields if f not in fields_meta]
     if missing:
         log(f"Missing expected fields on project board: {missing}. "
@@ -107,8 +113,6 @@ def update_project_board_node(state: VEPState) -> Any:
         return {"last_check_times": last_check_times}
 
     # Get board_veps from indexed context for item_id lookup
-    index_cache_minutes = state.get("index_cache_minutes", 60)
-    indexed_context = create_indexed_context(cache_max_age_minutes=index_cache_minutes)
     board_veps = indexed_context.get("board_veps", {})
 
     updated = 0
@@ -136,15 +140,7 @@ def update_project_board_node(state: VEPState) -> Any:
             skipped += 1
             continue
 
-        # Build field updates
-        field_updates = {
-            "Agent Urgency": row.get("urgency", ""),
-            "Agent Comment": row.get("status_comment", ""),
-            "Proposal PRs": format_pr_links_urls(row.get("proposal_prs", [])),
-            "Impl PRs": format_pr_links_urls(row.get("impl_prs", [])),
-        }
-
-        count = update_project_item_fields(project_id, item_id, field_updates, fields_meta)
+        count = update_project_item_fields(project_id, item_id, board_field_values(row), fields_meta)
         if count > 0:
             updated += 1
         else:

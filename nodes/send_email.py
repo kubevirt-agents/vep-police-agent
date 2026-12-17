@@ -276,9 +276,13 @@ def send_email_node(state: VEPState) -> Any:
             message = alert.get("message", "")
             metadata = alert.get("metadata", {})
 
-            vep_url = f"https://github.com/kubevirt/enhancements/issues/{vep_id}"
-            vep_link = f'<a href="{vep_url}">{vep_name}</a>'
-            vep_display = f"{vep_link} - {vep_title}" if vep_title else vep_link
+            # General alerts (vep_id 0) have no tracker issue to link to.
+            if vep_id:
+                vep_url = f"https://github.com/kubevirt/enhancements/issues/{vep_id}"
+                vep_link = f'<a href="{vep_url}">{vep_name}</a>'
+                vep_display = f"{vep_link} - {vep_title}" if vep_title else vep_link
+            else:
+                vep_display = vep_name
             html_body += f"""
 <div class="alert {severity}">
   <div class="vep-id">{vep_display}</div>
@@ -324,9 +328,12 @@ def send_email_node(state: VEPState) -> Any:
                 vep_title = vep_title[:37] + "..."
             title = alert.get("title", "")
             message = alert.get("message", "")
-            vep_url = f"https://github.com/kubevirt/enhancements/issues/{vep_id}"
             vep_display = f"{vep_name} ({vep_title})" if vep_title else vep_name
-            text_body += f"  - {vep_display}: {title}\n    {message}\n    {vep_url}\n"
+            if vep_id:
+                vep_url = f"https://github.com/kubevirt/enhancements/issues/{vep_id}"
+                text_body += f"  - {vep_display}: {title}\n    {message}\n    {vep_url}\n"
+            else:
+                text_body += f"  - {vep_display}: {title}\n    {message}\n"
         text_body += "\n"
     
     # Send via Resend

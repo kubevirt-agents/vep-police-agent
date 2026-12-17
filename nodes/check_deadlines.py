@@ -16,7 +16,6 @@ from state import ReleaseSchedule, VEPState
 
 class DeadlineFetchResponse(FetchResponse):
     """Response model for deadline fetch."""
-    current_release: str | None = None
     release_schedule: ReleaseSchedule | None = None
 
 
@@ -94,21 +93,19 @@ If release_schedule is missing, fetch it first using GitHub MCP tools."""
     vep_updates_by_check["check_deadlines"] = {"context_field": "deadline", "updates": context_by_id}
 
     # Update release schedule if LLM fetched it
-    current_release = state.get("current_release")
     release_schedule_out = state.get("release_schedule")
 
     if result.release_schedule:
         release_schedule_out = result.release_schedule
         log(f"Fetched release schedule for {result.release_schedule.version}", node="check_deadlines")
 
-    if result.current_release:
-        current_release = result.current_release
-
     log(f"Fetched deadline context for {len(context_by_id)} VEP(s)", node="check_deadlines")
 
     return {
         "last_check_times": last_check_times,
-        "current_release": current_release,
+        # The indexed context is the single source of the current release:
+        # a fetch-tier answer must not rename it for analysis.
+        "current_release": state.get("current_release"),
         "release_schedule": release_schedule_out,
         "vep_updates_by_check": vep_updates_by_check,
     }

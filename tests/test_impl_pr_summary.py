@@ -20,10 +20,13 @@ from nodes.analyze_combined import (
     _is_bot_only_activity,
     analyze_combined_node,
 )
+from services.release_membership import ReleaseBoundary
 from services.response_models import AnalyzeAttentionResponse
 from state import PRInfo, VEPActivity, VEPCompliance, VEPInfo, VEPMilestone
 
 CUTOFF = datetime(2026, 10, 21, tzinfo=UTC)
+# Code-Freeze-only boundary (no branch point): the pre-branch-cut fallback.
+BOUNDARY = ReleaseBoundary(version=None, cutoff=CUTOFF)
 NOW = datetime(2026, 11, 22, tzinfo=UTC)
 
 
@@ -37,7 +40,6 @@ def _make_pr(number: int, state: str = "open", labels: list[str] | None = None,
         created_at=datetime(2026, 8, 1, tzinfo=UTC),
         updated_at=datetime(2026, 11, 20, tzinfo=UTC),
         author="author1",
-        merged=state == "merged",
         merged_at=merged_at,
         labels=labels or [],
         conversation=conversation or {},
@@ -58,10 +60,7 @@ def _make_vep(impl_prs: list[PRInfo]) -> VEPInfo:
             version="v1.11", status="Tracked", promotion_phase="Net New",
             exception_phase="None", target_stage="Alpha", all_code_prs_merged=False,
         ),
-        compliance=VEPCompliance(
-            template_complete=True, all_sigs_signed_off=True, vep_merged=False,
-            prs_linked=True, docs_pr_created=True, labels_valid=True,
-        ),
+        compliance=VEPCompliance(tracker_closed=False, prs_linked=True, labels_valid=True),
         activity=VEPActivity(last_activity=datetime.now(UTC), days_since_update=1),
         tracking_issue=None,
         implementation_prs=impl_prs,
@@ -96,8 +95,9 @@ def test_days_since():
 
 
 def test_impl_pr_summary_carries_blockers_and_staleness():
+    # _impl_pr_summary measures commit age against the real clock.
     conversation = {
-        "last_commit_pushed_at": (NOW - timedelta(days=88)).isoformat(),
+        "last_commit_pushed_at": (datetime.now(UTC) - timedelta(days=88)).isoformat(),
         "days_since_last_human_activity": 4,
         "last_comment_author": "kubevirt-commenter-bot",
         "approved_count": 0,
@@ -106,7 +106,7 @@ def test_impl_pr_summary_carries_blockers_and_staleness():
     held = _make_pr(19638, labels=["do-not-merge/hold", "sig/compute"], conversation=conversation)
     vep = _make_vep([held])
 
-    summary = _impl_pr_summary(vep, CUTOFF)
+    summary = _impl_pr_summary(vep, BOUNDARY)
 
     assert len(summary) == 1
     entry = summary[0]
@@ -127,7 +127,7 @@ def test_impl_pr_summary_filters_to_current_release():
     abandoned = _make_pr(103, state="closed")
     vep = _make_vep([current_open, previous_merged, abandoned])
 
-    summary = _impl_pr_summary(vep, CUTOFF)
+    summary = _impl_pr_summary(vep, BOUNDARY)
 
     assert [e["number"] for e in summary] == [101]
     assert summary[0]["blocking_labels"] == ["needs-rebase"]
@@ -136,7 +136,7 @@ def test_impl_pr_summary_filters_to_current_release():
     vep_all_previous = _make_vep([
         _make_pr(102, state="merged", merged_at=datetime(2026, 9, 1, tzinfo=UTC)),
     ])
-    assert _impl_pr_summary(vep_all_previous, CUTOFF) == []
+    assert _impl_pr_summary(vep_all_previous, BOUNDARY) == []
 
 
 def _indexed_context(release_phase: str) -> dict:
@@ -149,7 +149,7 @@ def _indexed_context(release_phase: str) -> dict:
     }
 
 
-def _run_analyze(vep: VEPInfo, release_phase: str) -> dict:
+def _run_analyze(vep: VEPInfo, release_phase: str, context: dict | None = None) -> dict:
     """Run analyze_combined_node with a stubbed LLM; return the batch context."""
     captured = {}
 
@@ -161,7 +161,7 @@ def _run_analyze(vep: VEPInfo, release_phase: str) -> dict:
         )
 
     with patch("nodes.analyze_combined.create_indexed_context",
-               return_value=_indexed_context(release_phase)), \
+               return_value=context or _indexed_context(release_phase)), \
          patch("nodes.analyze_combined.invoke_llm_check", side_effect=fake_invoke):
         analyze_combined_node({"veps": [vep], "last_check_times": {}})
     return captured
@@ -202,3 +202,70 @@ def test_non_design_phase_keeps_full_impl_prs():
     assert "implementation_prs" in vep_data
     assert vep_data["implementation_prs"][0]["labels"] == ["do-not-merge/hold"]
     assert "impl_pr_summary" not in vep_data
+
+
+def test_design_phase_summary_follows_release_branch():
+    # release-1.10 branched at the merge of #19294 and #19637 was backported
+    # before v1.10.0 GA, so both shipped in v1.10. #19478 has only a closed
+    # backport and is current work.
+    context = {
+        **_indexed_context("design"),
+        "current_release": "v1.11",
+        "previous_release": {
+            "version": "v1.10", "branch": "release-1.10", "ga": "2026-11-18",
+            "branch_point": "2026-10-29T02:50:44Z", "branch_point_pr": 19294,
+        },
+        "prs_index": [
+            {"number": 19690, "base_ref": "release-1.10", "state": "merged",
+             "merged_at": "2026-10-30T18:07:50Z", "title": "[release-1.10] PR 19637",
+             "body_preview": "This is an automated cherry-pick of #19637"},
+            {"number": 20024, "base_ref": "release-1.10", "state": "closed",
+             "merged_at": None, "title": "[release-1.10] PR 19478",
+             "body_preview": "This is an automated cherry-pick of #19478"},
+        ],
+    }
+    vep = _make_vep([
+        _make_pr(19294, state="merged", merged_at=datetime(2026, 10, 29, 2, 50, 45, tzinfo=UTC)),
+        _make_pr(19637, state="merged", merged_at=datetime(2026, 10, 30, 5, 58, 42, tzinfo=UTC)),
+        _make_pr(19478, state="merged", merged_at=datetime(2026, 10, 30, 21, 19, 47, tzinfo=UTC)),
+    ])
+
+    vep_data = _run_analyze(vep, "design", context)["batch_context"]["veps"][0]
+
+    assert [e["number"] for e in vep_data["impl_pr_summary"]] == [19478]
+    previous_work = " ".join(vep_data["previous_release_work"])
+    assert "kubevirt#19294" in previous_work
+    assert "kubevirt#19637" in previous_work
+    assert "kubevirt#19478" not in previous_work
+    assert "v1.10" in previous_work
+
+
+def test_previous_release_work_in_every_phase():
+    # From VEP Freeze on the model sees full implementation_prs and no
+    # branch point, so the previous-release facts must be there to apply
+    # the membership rule - not only during the design phase.
+    context = {
+        **_indexed_context("development"),
+        "current_release": "v1.11",
+        "previous_release": {
+            "version": "v1.10", "branch": "release-1.10", "ga": "2026-11-18",
+            "branch_point": "2026-10-29T02:50:44Z", "branch_point_pr": 19294,
+        },
+        "prs_index": [
+            {"number": 19690, "base_ref": "release-1.10", "state": "merged",
+             "merged_at": "2026-10-30T18:07:50Z", "title": "[release-1.10] PR 19637",
+             "body_preview": "This is an automated cherry-pick of #19637"},
+        ],
+    }
+    vep = _make_vep([
+        _make_pr(19294, state="merged", merged_at=datetime(2026, 10, 29, 2, 50, 45, tzinfo=UTC)),
+        _make_pr(19478, state="merged", merged_at=datetime(2026, 10, 30, 21, 19, 47, tzinfo=UTC)),
+    ])
+
+    vep_data = _run_analyze(vep, "development", context)["batch_context"]["veps"][0]
+
+    assert "implementation_prs" in vep_data
+    previous_work = " ".join(vep_data["previous_release_work"])
+    assert "kubevirt#19294" in previous_work
+    assert "kubevirt#19478" not in previous_work
+    assert "v1.10" in previous_work

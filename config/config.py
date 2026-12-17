@@ -17,7 +17,29 @@ VERSION_PROJECT_BOARDS: dict[str, int] = {
     "1.8": 19,
     "1.9": 21,
     "1.10": 22,
+    "1.11": 23,
 }
+
+# Board text fields the agent writes every cycle. They hold the agent's own
+# previous output, so they are never read back as input.
+AGENT_BOARD_FIELDS: tuple[str, ...] = ("Agent Urgency", "Agent Comment", "Proposal PRs", "Impl PRs")
+
+# The release team per release (the set rotates every cycle). A comment by
+# one of these logins that @-mentions the owner is a pending ask the owner
+# must answer. Seeded for v1.11 from kubevirt/sig-release OWNERS_ALIASES
+# (sig-release-approvers) plus the logins that ran the board-23 triage
+# pings; see get_release_team_logins for the lookup.
+RELEASE_TEAM_LOGINS: dict[str, list[str]] = {
+    "1.11": [
+        "aburdenthehand", "davidvossel", "dhiller", "fabiand", "fossedihelm",
+        "iholder101", "nirdothan", "rthallisey", "xpivarc",
+    ],
+}
+
+# kubevirt/enhancements approvers (repo OWNERS). Their tracker comments
+# count as asks the owner must answer, like release-team comments.
+ENHANCEMENTS_APPROVER_LOGINS: list[str] = ["iholder101", "vladikr", "xpivarc"]
+
 
 # Model configuration per node type
 # Architecture: fetch nodes use lightweight LLM to gather data, analysis nodes use powerful LLM to reason

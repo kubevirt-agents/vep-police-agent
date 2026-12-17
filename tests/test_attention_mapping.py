@@ -5,6 +5,7 @@ prefill/shortcut layers in analyze_combined, snapshot recording + level-
 transition anomaly detection, and VEPAttention validation.
 """
 
+import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -14,19 +15,21 @@ from pydantic import ValidationError
 from nodes.alert_formatting import get_urgency_level, status_comment
 from nodes.analyze_combined import (
     _apply_all_merged_shortcut,
+    _generic_fallback_attention,
     _prefill_phase_risk_attention,
 )
 from nodes.snapshot import _build_vep_record, _diff_snapshots
 from services.response_models import AttentionLevel, VEPAttention
 
 
-def _attention(level, reasons=None, health_summary="summary", is_stale=False, phase="development"):
+def _attention(level, reasons=None, health_summary="summary", is_stale=False, phase="development",
+               suggested_action=None):
     return {
         "attention_level": level,
         "attention_reasons": reasons or [],
         "health_summary": health_summary,
         "compliance_flags": [],
-        "suggested_action": None,
+        "suggested_action": suggested_action,
         "staleness": {"days_since_human_activity": 10 if is_stale else 1, "is_stale": is_stale, "stale_reason": None},
         "phase": phase,
     }
@@ -43,10 +46,7 @@ def _vep(analysis=None, **kwargs):
         "analysis": analysis,
         "implementation_prs": [],
         "enhancement_prs": [],
-        "compliance": SimpleNamespace(
-            vep_merged=False, template_complete=True, all_sigs_signed_off=True,
-            prs_linked=True, docs_pr_created=True, labels_valid=True,
-        ),
+        "compliance": SimpleNamespace(tracker_closed=False, prs_linked=True, labels_valid=True),
         "activity": SimpleNamespace(days_since_update=1, review_lag_days=None),
         "context": SimpleNamespace(deadline={}),
         "current_milestone": SimpleNamespace(promotion_phase="Net New", status="Tracked"),
@@ -88,13 +88,25 @@ class TestStatusComment:
         assert "Proposal PR stalled." in comment
         assert "Stale for 15 days." in comment
 
-    def test_appends_stale_marker(self):
+    def test_stale_vep_has_no_stale_marker(self):
         vep = _vep(analysis={"attention": _attention("needs_attention", is_stale=True)})
-        assert status_comment(vep).endswith("[STALE]")
-
-    def test_no_stale_marker_when_not_stale(self):
-        vep = _vep(analysis={"attention": _attention("ok", is_stale=False)})
         assert "[STALE]" not in status_comment(vep)
+
+    def test_appends_next_step_from_suggested_action(self):
+        vep = _vep(analysis={"attention": _attention(
+            "watch",
+            reasons=[{"kind": "review", "text": "No review for 20 days."}],
+            health_summary="Proposal PR waiting on review.",
+            suggested_action="reviewer to review the proposal PR.",
+        )})
+        assert status_comment(vep) == (
+            "Proposal PR waiting on review. - No review for 20 days. "
+            "Next: reviewer to review the proposal PR."
+        )
+
+    def test_no_next_step_without_suggested_action(self):
+        vep = _vep(analysis={"attention": _attention("ok", health_summary="On track.")})
+        assert status_comment(vep) == "On track."
 
     def test_no_analysis(self):
         vep = _vep(analysis=None)
@@ -110,7 +122,7 @@ class TestAllMergedShortcut:
         vep = _vep(
             analysis={"attention": _attention("needs_attention")},
             implementation_prs=[SimpleNamespace(state="merged"), SimpleNamespace(state="closed")],
-            compliance=SimpleNamespace(vep_merged=True),
+            compliance=SimpleNamespace(tracker_closed=True),
             context=SimpleNamespace(deadline={"ef_passed": True, "cf_passed": True}),
         )
         _apply_all_merged_shortcut(vep, "development", None)
@@ -208,6 +220,46 @@ class TestPrefillPhaseRiskAttention:
         _prefill_phase_risk_attention([vep], phase_risks, "development", {"fraction_through_phase": 0.2})
 
         assert vep.analysis["attention"]["attention_level"] == "watch"
+
+
+class TestDeterministicNextStepForm:
+    """Every deterministic suggested_action is rendered verbatim as the board
+    comment's Next line, so each one must read "<role> to <action>"."""
+
+    def test_prefill_and_fallback_actions_are_role_form(self):
+        late = {"fraction_through_phase": 0.7}
+        stale_open_pr = SimpleNamespace(
+            state="open", merged=False, conversation={"days_since_last_human_activity": 15})
+
+        prefill_no_impl = _vep(tracking_issue_id=11, name="vep-0011", analysis=None)
+        _prefill_phase_risk_attention([prefill_no_impl], [{
+            "has_risks": True, "vep_id": 11, "vep_name": "vep-0011", "phase": "development",
+            "proposal_merged": True, "proposal_pr": None, "stale_impl_prs": [],
+            "days_to_deadline": 10,
+        }], "development", late)
+
+        prefill_stale_proposal = _vep(tracking_issue_id=12, name="vep-0012", analysis=None)
+        _prefill_phase_risk_attention([prefill_stale_proposal], [{
+            "has_risks": True, "vep_id": 12, "vep_name": "vep-0012", "phase": "design",
+            "proposal_pr": {"number": 100, "review_count": 1, "days_since_update": 15},
+            "stale_impl_prs": [], "days_to_deadline": 5,
+        }], "design", late)
+
+        cases = [
+            ("prefill: no impl PRs late in phase", prefill_no_impl.analysis["attention"]),
+            ("prefill: stale proposal near EF", prefill_stale_proposal.analysis["attention"]),
+            ("fallback: no proposal PR late in design",
+             _generic_fallback_attention(_vep(), "design", late, None)),
+            ("fallback: stale open proposal PR",
+             _generic_fallback_attention(_vep(enhancement_prs=[stale_open_pr]), "design", late, None)),
+            ("fallback: stale open impl PRs",
+             _generic_fallback_attention(_vep(implementation_prs=[stale_open_pr]), "development", late, None)),
+            ("fallback: no impl PRs late in development",
+             _generic_fallback_attention(_vep(), "development", late, None)),
+        ]
+        for label, attention in cases:
+            assert re.match(r"(author|reviewer|approver|owner|release team) to ",
+                            attention["suggested_action"]), label
 
 
 class TestSnapshotRecordAndCompare:

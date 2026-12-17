@@ -20,7 +20,8 @@ criteria the VEP promised; policy violations.
 ## Release cycle phases
 
 Phases are derived from named, reliable freeze dates. `cycle_start` is the
-**previous release's Code Freeze** (when master reopens for the next release).
+**previous release's Code Freeze** - the phase clock, not a PR-membership
+boundary (the previous release branch takes merges until GA).
 
 | Phase | Window | Focus |
 |---|---|---|
@@ -41,7 +42,7 @@ urgent at 90% through Implementation than at 10%.
 
 | Phase / position | Healthy (no attention) | Needs attention |
 |---|---|---|
-| Design, early | proposal PR exists & under review | no proposal PR; VEP not yet Tracked on board |
+| Design, early | proposal PR exists & under review | no proposal PR |
 | Design, near VEP Freeze | proposal reviewed, sign-offs landing | proposal unmerged, no SIG review, no sign-off |
 | Impl, just started | no impl PRs yet | (none — normal) |
 | Impl, mid | impl PRs open & progressing | impl PR open but silent for weeks; changes-requested unaddressed |
@@ -78,6 +79,37 @@ stage, not against whether a proposal PR is currently open:
   is a cleanup note (at most "watch"), not needs-attention, once the
   targeted stage has landed.
 
+### Scope
+
+Being on the board does not by itself commit a VEP to this release. Status
+"Proposed for consideration" means the owner wants this release. Moving a VEP
+to Tracked is the release team's call, never a next step to ask for. Missing
+labels on the tracking issue and an outdated board Status never make a VEP
+needs-attention on their own. The scope table caps the verdict before the
+phase playbook applies: when a row matches, its level is the ceiling.
+
+Each VEP arrives with a code-computed `scope`, derived in this precedence:
+the owner's statement in the tracker comments, then the board Status, then
+the tracker body's stage targets.
+
+- OUT: the tracker is closed, the owner said not this release, or the
+  targeted stage already shipped with nothing new open.
+- COMMITTED: Status is Tracked, At risk or Exception Required, or the owner
+  committed in a comment.
+- DECLARED: Status is Proposed for consideration, or the tracker body names
+  the current release for a stage whose predecessor already landed.
+- UNDECLARED: none of the above - no confirmed target for this release.
+
+A pending ask to the owner that has not passed the silence threshold is
+context, not an attention reason. A silent owner (an ask unanswered past the
+threshold) is "watch" at most with a confirm-or-drop next step; "needs
+attention" only inside the three weeks before a freeze.
+
+| Scope | Verdict | Next step |
+|---|---|---|
+| UNDECLARED (unconfirmed): no owner statement, committed Status or body target names the current release | "watch" (YELLOW) at most | owner to confirm the current release or drop it |
+| OUT of scope, even if still on the board | "ok" (GREEN) | release team to remove it from this release's board |
+
 ## Policy & compliance checklist
 
 Enumerated from `kubevirt/enhancements` (feature-lifecycle, templates, README
@@ -94,12 +126,22 @@ exceptions). Flag violations as attention items:
 ## Attribution rules (context for reasoning)
 
 - VEP number == the GitHub **tracking issue** number (KEP model).
-- **One PR → at most one VEP**, via the PR's referenced tracking issue only.
-  No transitive "Depends on"; sub-VEP issue bodies listing a parent's design
-  PRs must not leak onto the sub-VEP.
+- **One PR → at most one VEP**, via the PR's referenced tracking issue: the
+  first reference that names a real tracker issue (a declaration pointing at
+  a PR number is not a reference). No transitive "Depends on"; sub-VEP issue
+  bodies listing a parent's design PRs must not leak onto the sub-VEP.
+- A PR that declares a real tracker which is not on this release's board is
+  **related** to whatever tracker lists it, never owned by it.
+- PRs a tracker lists under post-GA cleanup, in a list it disclaims as
+  tracking related work, or in a child-VEP list are **cross-references**, not
+  implementation. A proposal PR the tracker lists owns the PR only when
+  nothing competing declares it.
 - The **current-cycle project board is the cycle oracle**: a VEP is in-scope
   iff it is on the board with a live Status (not Removed / Complete) and is not
   next-cycle-only. Ignore next-cycle VEPs entirely.
 - Open PR referencing an in-scope VEP = current-cycle candidate **regardless of
-  age** (staleness is an attention signal, not an exclusion). Merged PR belongs
-  to the cycle its `mergedAt` falls in. Closed-unmerged = dropped.
+  age** (staleness is an attention signal, not an exclusion). A merged impl PR
+  belongs to the previous release when it is on the previous release branch by
+  ancestry (merged to main at or before the branch point, or backported there
+  before GA). A merged proposal PR belongs to the cycle its `mergedAt` falls
+  in. Closed-unmerged = dropped.

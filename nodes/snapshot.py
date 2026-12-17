@@ -3,16 +3,19 @@
 Produces diff-friendly output files after each agent cycle:
 - output/vep_snapshot_YYYYMMDD_HHMM.yaml - timestamped VEP status
 - output/realizations.txt - changes and anomalies vs previous run
+- output/board_fields.json - the agent's board field values per VEP (eval input)
 
 Keeps the last 10 snapshots, older ones are pruned automatically.
 """
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from nodes.alert_formatting import board_field_values
 from services.utils import log
 from state import VEPState
 
@@ -20,11 +23,8 @@ OUTPUT_DIR = Path(__file__).parent.parent / "output"
 
 # Compliance field display names -> VEPCompliance attribute names
 _COMPLIANCE_FIELDS = {
-    "template": "template_complete",
-    "sigs-signed-off": "all_sigs_signed_off",
-    "vep-merged": "vep_merged",
+    "tracker-closed": "tracker_closed",
     "prs-linked": "prs_linked",
-    "docs-pr": "docs_pr_created",
     "labels": "labels_valid",
 }
 
@@ -98,6 +98,34 @@ def dump_snapshot(state: VEPState, cycle_duration: float = 0) -> None:
     log(f"Snapshot written: {len(vep_records)} VEPs", node="snapshot")
 
 
+def write_board_fields(summary_table: list[dict[str, Any]], veps: list[Any], path: Path) -> None:
+    """Write the board field values of a cycle in the eval grader's input format.
+
+    One entry per summary row: the exact Agent Urgency, Agent Comment, Proposal
+    PRs and Impl PRs text update_project_board writes, plus the board's Status
+    (None when unset). Written whether or not the board is updated, so runs
+    with --skip-update-board or --veps can be graded with eval/grade.py.
+    """
+    status_by_vep = {
+        vep.tracking_issue_id: ((vep.board_fields or {}).get("fields") or {}).get("Status")
+        for vep in veps
+    }
+    rows = []
+    for row in sorted(summary_table, key=lambda r: r["vep_number"]):
+        fields = board_field_values(row)
+        rows.append({
+            "vep": row["vep_number"],
+            "urgency": fields["Agent Urgency"],
+            "comment": fields["Agent Comment"],
+            "proposal_prs": fields["Proposal PRs"],
+            "impl_prs": fields["Impl PRs"],
+            "status": status_by_vep.get(row["vep_number"]),
+        })
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rows, indent=2) + "\n")
+    log(f"Board fields written: {len(rows)} VEPs to {path}", node="snapshot")
+
+
 def generate_realizations(state: VEPState, cycle_duration: float = 0) -> None:
     """Compare current vs previous snapshot, write output/realizations.txt."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -152,8 +180,14 @@ def generate_realizations(state: VEPState, cycle_duration: float = 0) -> None:
 
 
 def snapshot_node(state: VEPState) -> Any:
-    """Graph node that writes per-cycle snapshot and realizations."""
+    """Graph node that writes per-cycle board fields, snapshot and realizations."""
     import time as _time
+
+    try:
+        write_board_fields(state.get("vep_summary_table", []), state.get("veps", []),
+                           OUTPUT_DIR / "board_fields.json")
+    except OSError as e:
+        log(f"Board fields write failed: {e}", node="snapshot", level="ERROR")
 
     if state.get("vep_filter"):
         # A subset run must not write snapshots or realizations - the next
@@ -267,11 +301,7 @@ def _format_pr_list(prs) -> list[dict[str, Any]]:
     sorted_prs = sorted(prs, key=lambda p: p.number)
     result = []
     for pr in sorted_prs:
-        state = "unknown"
-        if pr.merged:
-            state = "merged"
-        elif pr.state:
-            state = pr.state.lower()
+        state = pr.state.lower() if pr.state else "unknown"
         result.append({"number": pr.number, "state": state})
     return result
 

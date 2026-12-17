@@ -3,7 +3,7 @@
 AI-powered governance agent for monitoring KubeVirt [Virtualization Enhancement Proposals](https://github.com/kubevirt/enhancements) (VEPs).
 
 **What it does:**
-- Maintains a [Google Sheet dashboard](https://docs.google.com/spreadsheets/d/12evICwzi3Hpkbc3vWLp6pKEQNz7G3yFblWP2b764et4) and a [GitHub Project board](https://github.com/orgs/kubevirt/projects/21) with real-time VEP status.
+- Maintains a [Google Sheet dashboard](https://docs.google.com/spreadsheets/d/12evICwzi3Hpkbc3vWLp6pKEQNz7G3yFblWP2b764et4) and a [GitHub Project board](https://github.com/orgs/kubevirt/projects/23) with real-time VEP status.
 - Sends Slack alerts ([#kubevirt-vep-agent-alerts](https://cloud-native.slack.com/archives/C0A99UAFW1M) channel on the CNCF Slack)
 - Send email summaries.
   - currently only to iholder101. Will resolve this limitation moving forward.
@@ -11,7 +11,7 @@ AI-powered governance agent for monitoring KubeVirt [Virtualization Enhancement 
 
 **Key capabilities:**
 - Discovers VEPs from GitHub issues, PRs, and docs.
-- Monitors compliance (SIG sign-offs, template completeness).
+- Monitors compliance (SIG labels, template completeness).
 - Tracks Enhancement Freeze (EF) and Code Freeze (CF) deadlines.
 - Flags inactive VEPs and escalates persistent issues.
 - Runs continuously or as one-shot (for cron jobs).
@@ -94,9 +94,16 @@ graph TD
 **Flow Summary:**
 1. `scheduler` coordinates all operations on configurable intervals.
 2. `fetch_veps` discovers VEPs from GitHub and returns to scheduler.
+   - VEPs are named by tracking issue number (`vep-0525` for tracker #525, even if its title names another number).
+   - Human-set board fields pass through as set: an empty Status stays `unset`, an empty Target Stage or Promotion Phase stays `unknown`.
+   - The four agent-owned board fields (Agent Urgency, Agent Comment, Proposal PRs, Impl PRs) hold the agent's own previous output and are never read back as input.
+   - PR attribution is candidate-based with reciprocity: a PR's references are collected in priority order (keyword declarations, title, generic forms) and the first one naming a real tracker issue wins, so a declaration pointing at a PR number falls through to the title. A PR belongs to the tracker it declares; a tracker's own PR list owns a PR only when nothing competing declares it. PRs the tracker links but does not own - post-GA cleanup, lists the tracker disclaims as related work, child-VEP lists, or another tracker's PRs - are tracked as "related" impl PRs, never as implementation (the tracker's own previous-release PRs are simply dropped by the cycle filter). The same rules attribute proposal PRs (a tracker listing with nothing competing owns a PR that declares nothing), and tracker-listed PRs missing from an index are fetched ("widened") so the same cycle filters apply to them.
+   - The index is built from GitHub GraphQL listings (tracking issues, proposal PRs, and the kubevirt PR search), which carry labels, draft state, merge dates and file paths. The issue and proposal-PR listings fall back to the MCP tools when GraphQL is unavailable, and a listing that comes back short of the API's own total raises a high-severity index-incomplete alert in the digest.
+   - The current release is the lowest version whose GA is still ahead, parsed from the kubevirt/sig-release schedules, so a new schedule directory does not switch releases before the previous release ships. Board reads and writes resolve the same version.
+   - The board query also fetches each tracker's labels, assignees, author and last comments. From those, `fetch_veps` computes in code the VEP's scope class (out / committed / declared / undeclared - owner statement beats board Status beats tracker body), the resolved target stage, and any pending ask to the owner (a release-team or enhancements-approver comment @-mentioning them that no later human comment on the owner side answers, with a freeze-aware silence threshold). The human comments reach the analysis LLM as quoted owner statements.
 3. Scheduler routes to `run_monitoring`, which fans out to five parallel check nodes (deadlines, activity, compliance, exceptions, phase risks) using the fast model.
 4. `merge_vep_updates` combines context data (deterministic, no LLM).
-5. `analyze_combined` (heavy model) does cross-domain reasoning and generates alerts, anchored to `docs/governance-model.md` (phase playbook, graduated-work rule, and policy rules) and a temporal-context object (cycle phase, days into/left in phase, next freeze) that calibrates urgency to where the cycle stands. Uses the previous release's code freeze date to distinguish current-release vs previous-release PRs - VEPs with only old PRs are flagged instead of shown as complete, except when the targeted stage's design already merged and its implementation landed or is progressing (then the VEP is on track).
+5. `analyze_combined` (heavy model) does cross-domain reasoning and generates alerts, anchored to `docs/governance-model.md` (phase playbook, graduated-work rule, scope table, and policy rules) and a temporal-context object (cycle phase, days into/left in phase, next freeze) that calibrates urgency to where the cycle stands. Distinguishes current-release from previous-release impl PRs by git ancestry: a PR merged to main at or before the previous release's branch point (the merge base of main and the release branch), or backported to that branch before its GA, shipped in the previous release. Proposal PRs follow the previous Code Freeze date, which is also the fallback boundary for impl PRs and the phase clock. VEPs with only previous-release PRs are flagged instead of shown as complete, except when the targeted stage's design already merged and its implementation landed or is progressing (then the VEP is on track).
 6. `detect_changes` compares to previous run for accurate change reporting.
 7. `update_sheets`, `update_project_board`, and `alert_summary` run on schedule; alerts fan out to email and Slack.
 
@@ -223,7 +230,7 @@ podman run --rm --pull=newer \
 | `--mock-analyzed-combined` | Skip LLM in analyze node |
 | `--mock-alert-summary` | Skip LLM in alert node |
 | `--use-state-cache` | Use cached state from previous run |
-| `--veps 491,vep-0465` | Debug subset: only these VEPs. Force-skips board/sheets/email/Slack writes, detect_changes and snapshots, and writes the state cache to `cache/state_cache_subset.json` |
+| `--veps 491,vep-0465` | Debug subset: only these VEPs. Force-skips board/sheets/email/Slack writes, detect_changes and snapshots (`output/board_fields.json` is still written), and writes the state cache to `cache/state_cache_subset.json` |
 
 **Cache control:**
 | Flag | Description |
@@ -325,6 +332,7 @@ Each agent cycle produces deterministic output files in `output/`:
 |------|-------------|
 | `vep_snapshot_YYYYMMDD_HHMM.yaml` | Timestamped VEP status (sorted, fixed field order). Last 10 kept. |
 | `realizations.txt` | Changes vs previous run + anomaly flags |
+| `board_fields.json` | Per VEP, the exact Agent Urgency / Agent Comment / Proposal PRs / Impl PRs text the board update writes, plus the board Status. Also written with `--skip-update-board` and `--veps`, so any run can be graded with `eval/grade.py` |
 
 **Diff-based review workflow:**
 
@@ -368,12 +376,38 @@ python3 scripts/replay_analyze.py \
 
 # Optional: replay only some VEPs
 python3 scripts/replay_analyze.py --veps 491,465
+
+# Frozen: replay a fixed state/index pair whatever its age, no live GitHub
+python3 scripts/replay_analyze.py --state-cache cache/state_cache_subset.json \
+  --frozen cache/index_cache.json
 ```
 
+Without `--frozen`, an index cache older than 240 minutes is rebuilt from live
+GitHub. `--frozen [INDEX_CACHE]` (default `cache/index_cache.json`) uses the
+cache at any age, exits if it cannot be loaded, and skips the live state lookup
+for impl PRs a tracker lists but the index lacks (they are dropped).
+
 Prints a per-VEP table (number, urgency, comment) plus wall time per batch,
-and writes `{number: {urgency, comment, attention_level, ...}}` to `--out`.
+writes `{number: {urgency, comment, attention_level, ...}}` to `--out`, and
+the would-be board fields to `--board-fields` (default `output/board_fields.json`).
 Model/thinking/timeout come from the usual env vars (`HEAVY_MODEL`,
 `HEAVY_THINKING_LEVEL`, `LLM_TIMEOUT_HEAVY`).
+
+## Evaluation
+
+`eval/` grades the agent's board fields against hand-audited labels, offline
+(no network, no LLM). Every run writes its would-be board fields to
+`output/board_fields.json`, so any run - normal, skip-flagged, or a frozen
+replay - can be graded:
+
+```bash
+python3 eval/grade.py output/board_fields.json
+```
+
+CI runs the tests on every PR, pins the dev-set baseline numbers, and
+enforces the eval rules: labels change only in label PRs, and no eval
+VEP or PR number may appear anywhere the agent reads. See `eval/README.md`
+for metrics, the frozen-replay workflow, and the label discipline.
 
 ## Troubleshooting
 

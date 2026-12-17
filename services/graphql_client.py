@@ -16,6 +16,7 @@ from services.utils import log
 
 # GitHub GraphQL API endpoint
 GRAPHQL_API_URL = "https://api.github.com/graphql"
+REST_API_URL = "https://api.github.com"
 
 # Hardcoded repository names
 ENHANCEMENTS_REPO = "kubevirt/enhancements"
@@ -39,13 +40,16 @@ query($orgName: String!, $cursor: String) {
 }
 """
 
-# GraphQL query to fetch all items from a Project V2 board with ALL field types
+# GraphQL query to fetch all items from a Project V2 board with ALL field types.
+# Issue items also carry their labels, assignees, author, updatedAt and the
+# last comments - owner intent for scope decisions lives in those comments.
+# Items page at 25 because the nested comment connection raises the page cost.
 _PROJECT_BOARD_QUERY = """
 query($orgName: String!, $projectNumber: Int!, $cursor: String) {
   organization(login: $orgName) {
     projectV2(number: $projectNumber) {
       title
-      items(first: 100, after: $cursor) {
+      items(first: 25, after: $cursor) {
         nodes {
           id
           content {
@@ -56,6 +60,29 @@ query($orgName: String!, $projectNumber: Int!, $cursor: String) {
               url
               state
               body
+              updatedAt
+              author {
+                login
+              }
+              assignees(first: 10) {
+                nodes {
+                  login
+                }
+              }
+              labels(first: 20) {
+                nodes {
+                  name
+                }
+              }
+              comments(last: 30) {
+                nodes {
+                  author {
+                    login
+                  }
+                  body
+                  createdAt
+                }
+              }
               repository {
                 nameWithOwner
               }
@@ -71,7 +98,7 @@ query($orgName: String!, $projectNumber: Int!, $cursor: String) {
               }
             }
           }
-          fieldValues(first: 20) {
+          fieldValues(first: 50) {
             nodes {
               __typename
               ... on ProjectV2ItemFieldSingleSelectValue {
@@ -231,6 +258,94 @@ query($owner: String!, $repo: String!, $number: Int!) {
 }
 """
 
+# GraphQL query to list all issues in a repository with the fields the VEP
+# index needs. The MCP server's issue search is REST-search rate limited and
+# historically truncated, while this connection pages through every issue
+# and reports the repository's own totalCount.
+_ISSUES_LISTING_QUERY = """
+query($owner: String!, $repo: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    issues(first: 100, after: $cursor) {
+      totalCount
+      nodes {
+        number
+        title
+        state
+        body
+        url
+        createdAt
+        updatedAt
+        author { login }
+        assignees(first: 5) { nodes { login } }
+        labels(first: 20) { nodes { name } }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+# GraphQL query to list all pull requests in a repository. Unlike the MCP
+# tools, it returns labels, isDraft and the changed file paths that PR state
+# and cross-VEP attribution need, plus mergedAt for every PR.
+_PULL_REQUESTS_LISTING_QUERY = """
+query($owner: String!, $repo: String!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(first: 100, after: $cursor) {
+      totalCount
+      nodes {
+        number
+        title
+        state
+        body
+        url
+        isDraft
+        merged
+        mergedAt
+        createdAt
+        updatedAt
+        author { login }
+        labels(first: 20) { nodes { name } }
+        files(first: 20) { nodes { path } }
+        baseRefName
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+# GraphQL search for PRs. The MCP REST search results carry no
+# pull_request.merged_at (server 2.2.0), so every PR found that way was
+# marked unmerged. GraphQL returns full PullRequest objects, mergedAt
+# included. The search index serves at most 1000 results per query, so
+# callers must keep each query under that cap or treat the shortfall as an
+# incomplete fetch.
+_PULL_REQUEST_SEARCH_QUERY = """
+query($query: String!, $cursor: String) {
+  search(query: $query, type: ISSUE, first: 100, after: $cursor) {
+    issueCount
+    nodes {
+      ... on PullRequest {
+        number
+        title
+        state
+        body
+        url
+        isDraft
+        merged
+        mergedAt
+        createdAt
+        updatedAt
+        labels(first: 20) { nodes { name } }
+        baseRefName
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+
 # GraphQL mutation to update a single field value on a project item
 _UPDATE_FIELD_MUTATION = """
 mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {
@@ -332,6 +447,13 @@ def find_project_by_title(
     return None
 
 
+def _auth_headers() -> dict[str, str]:
+    github_token = os.environ.get("GITHUB_TOKEN")
+    if not github_token:
+        raise ValueError("GITHUB_TOKEN environment variable not set")
+    return {"Authorization": f"Bearer {github_token}"}
+
+
 def execute_graphql_query(query: str, variables: dict[str, Any]) -> dict[str, Any]:
     """Execute a GraphQL query against GitHub API.
 
@@ -345,23 +467,33 @@ def execute_graphql_query(query: str, variables: dict[str, Any]) -> dict[str, An
     Raises:
         Exception: If request fails or returns errors
     """
-    github_token = os.environ.get("GITHUB_TOKEN")
-    if not github_token:
-        raise ValueError("GITHUB_TOKEN environment variable not set")
-
-    headers = {
-        "Authorization": f"Bearer {github_token}",
-        "Content-Type": "application/json",
-    }
-
     response = requests.post(
         GRAPHQL_API_URL,
         json={"query": query, "variables": variables},
-        headers=headers,
+        headers={**_auth_headers(), "Content-Type": "application/json"},
         timeout=30,
     )
     response.raise_for_status()
     return response.json()
+
+
+def fetch_merge_base_commit(owner: str, repo: str, base: str, head: str) -> dict[str, Any]:
+    """Return the merge-base commit of two refs as the REST API describes it.
+
+    Uses the REST compare endpoint because GraphQL's Comparison type does not
+    expose the merge base.
+
+    Raises:
+        Exception: If the token is missing or the request fails
+    """
+    response = requests.get(
+        f"{REST_API_URL}/repos/{owner}/{repo}/compare/{base}...{head}",
+        params={"per_page": 1},
+        headers=_auth_headers(),
+        timeout=30,
+    )
+    response.raise_for_status()
+    return response.json().get("merge_base_commit") or {}
 
 
 def fetch_pr_conversation(owner: str, repo: str, number: int) -> dict[str, Any]:
@@ -394,6 +526,101 @@ def fetch_pr_conversation(owner: str, repo: str, number: int) -> dict[str, Any]:
 
     repository = (result.get("data") or {}).get("repository") or {}
     return repository.get("pullRequest") or {}
+
+
+def _fetch_connection(
+    query: str,
+    variables: dict[str, Any],
+    path: tuple[str, ...],
+    max_pages: int,
+) -> dict[str, Any]:
+    """Walk a paginated GraphQL connection, aggregating nodes across pages.
+
+    Returns {"nodes": [...], "totalCount": N}. totalCount is the connection's
+    own total (the search connection reports it as issueCount), so callers
+    can detect a short fetch. None means the query failed, letting callers
+    fall back to another source without exception handling.
+    """
+    nodes: list[dict[str, Any]] = []
+    total_count: int | None = None
+    cursor = variables.get("cursor")
+    for _page in range(max_pages):
+        try:
+            result = execute_graphql_query(query, {**variables, "cursor": cursor})
+        except Exception as e:
+            log(f"GraphQL query failed: {e}", node="graphql", level="ERROR")
+            return {"nodes": [], "totalCount": None}
+        if "errors" in result:
+            log(f"GraphQL errors: {result['errors']}", node="graphql", level="ERROR")
+            return {"nodes": [], "totalCount": None}
+
+        data: Any = result.get("data") or {}
+        for key in path:
+            data = (data.get(key) or {}) if isinstance(data, dict) else {}
+        if not data:
+            return {"nodes": [], "totalCount": None}
+
+        for total_key in ("totalCount", "issueCount"):
+            if isinstance(data, dict) and total_key in data:
+                total_count = data[total_key]
+        nodes.extend(node for node in data.get("nodes") or [] if node)
+
+        page_info = data.get("pageInfo") or {}
+        if not page_info.get("hasNextPage"):
+            return {"nodes": nodes, "totalCount": total_count}
+        cursor = page_info.get("endCursor")
+        if not cursor:
+            break
+    return {"nodes": nodes, "totalCount": total_count}
+
+
+def fetch_repository_issues(owner: str, repo: str, max_pages: int = 30) -> dict[str, Any]:
+    """Fetch all issues in a repository with labels, author and assignees.
+
+    Returns {"nodes": [issue node, ...], "totalCount": int} where totalCount
+    is the repository's full issue count. On any query failure returns
+    {"nodes": [], "totalCount": None} so callers can fall back to another
+    source.
+    """
+    return _fetch_connection(
+        _ISSUES_LISTING_QUERY,
+        {"owner": owner, "repo": repo},
+        ("repository", "issues"),
+        max_pages,
+    )
+
+
+def fetch_repository_pull_requests(owner: str, repo: str, max_pages: int = 40) -> dict[str, Any]:
+    """Fetch all pull requests in a repository with labels, draft state,
+    merge state and changed file paths.
+
+    Returns {"nodes": [pull request node, ...], "totalCount": int} where
+    totalCount is the repository's full PR count. On any query failure
+    returns {"nodes": [], "totalCount": None} so callers can fall back to
+    another source.
+    """
+    return _fetch_connection(
+        _PULL_REQUESTS_LISTING_QUERY,
+        {"owner": owner, "repo": repo},
+        ("repository", "pullRequests"),
+        max_pages,
+    )
+
+
+def search_pull_requests(query: str, max_pages: int = 10) -> dict[str, Any]:
+    """Search PRs via GraphQL, returning {"nodes": [...], "totalCount": int}.
+
+    Unlike the MCP REST search, the nodes are full PullRequest objects with
+    mergedAt, so merge state is real. The search index serves at most 1000
+    results per query (10 pages of 100): a fetch that stops there while
+    totalCount reports more is incomplete, not exhaustive.
+    """
+    return _fetch_connection(
+        _PULL_REQUEST_SEARCH_QUERY,
+        {"query": query},
+        ("search",),
+        max_pages,
+    )
 
 
 def _extract_field_value(field_node: dict[str, Any]) -> tuple[str | None, Any]:
@@ -534,7 +761,9 @@ def get_project_board_items(
                 if field_name and field_value is not None:
                     fields[field_name] = field_value
 
-            items.append({
+            # Issue-level owner data and comments (absent on PullRequest
+            # items, which the board listing does not consume).
+            item_data = {
                 "item_id": item.get("id"),
                 "number": content.get("number"),
                 "title": content.get("title"),
@@ -544,7 +773,29 @@ def get_project_board_items(
                 "content_type": content_type,
                 "repository": repo,
                 "fields": fields,
-            })
+            }
+            if content_type == "Issue":
+                item_data["author"] = (content.get("author") or {}).get("login")
+                item_data["assignees"] = [
+                    node.get("login") for node in
+                    (content.get("assignees") or {}).get("nodes", []) if node.get("login")
+                ]
+                item_data["labels"] = [
+                    node.get("name") for node in
+                    (content.get("labels") or {}).get("nodes", []) if node.get("name")
+                ]
+                item_data["updated_at"] = content.get("updatedAt")
+                # GraphQL last:N returns the newest N in chronological order.
+                item_data["comments"] = [
+                    {
+                        "author": (node.get("author") or {}).get("login"),
+                        "body": node.get("body") or "",
+                        "created_at": node.get("createdAt"),
+                    }
+                    for node in (content.get("comments") or {}).get("nodes", [])
+                ]
+
+            items.append(item_data)
 
         page_info = data.get("pageInfo", {})
         has_next_page = page_info.get("hasNextPage", False)
@@ -580,7 +831,7 @@ def get_veps_from_project_board(
         if item.get("content_type") == "Issue":
             issue_number = item.get("number")
             if issue_number:
-                veps[issue_number] = {
+                vep = {
                     "item_id": item.get("item_id"),
                     "title": item.get("title"),
                     "url": item.get("url"),
@@ -588,6 +839,10 @@ def get_veps_from_project_board(
                     "body": item.get("body"),
                     "fields": item.get("fields", {}),
                 }
+                for key in ("author", "assignees", "labels", "updated_at", "comments"):
+                    if key in item:
+                        vep[key] = item[key]
+                veps[issue_number] = vep
 
     log(f"Found {len(veps)} VEPs on project board #{project_number}", node="graphql")
     return veps

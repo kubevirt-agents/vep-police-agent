@@ -4,19 +4,25 @@ Loads a state cache (default: the subset cache written by --veps runs),
 strips each VEP's analysis so attention is recomputed from scratch, runs
 analyze_combined_node directly (no graph, no scheduler, no board/sheets/
 notification writes), and prints a per-VEP table plus wall time per batch.
-Results are also written to --out as JSON.
+Results are also written to --out as JSON, and the would-be board fields to
+--board-fields (the agent's output/board_fields.json format, for eval/grade.py).
 
 Model, thinking level, and timeout come from the usual configuration
 (HEAVY_MODEL, HEAVY_THINKING_LEVEL, LLM_TIMEOUT_HEAVY env vars; the
 analyze_combined node is on the heavy tier). This script adds no overrides.
 
+Without --frozen the index cache is rebuilt from live GitHub once it is older
+than 240 minutes. --frozen replays a fixed state/index pair at any age instead.
+
 Usage (inside the container, from /workspace):
     python3 scripts/replay_analyze.py
     python3 scripts/replay_analyze.py --state-cache cache/state_cache.json --veps 491,465 --out output/replay.json
+    python3 scripts/replay_analyze.py --state-cache cache/state_cache_subset.json --frozen cache/index_cache.json
 """
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -25,6 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from main import load_state_cache
+from services import indexer
 from services.utils import log
 
 
@@ -37,6 +44,22 @@ def _filter_veps(veps, tokens: list[str]) -> list:
         vep for vep in veps
         if str(vep.tracking_issue_id) in keep or vep.name.lower() in keep
     ]
+
+
+def _freeze_index(index_cache: Path) -> bool:
+    """Pin the indexer to index_cache at any age and cut its live GitHub lookups.
+
+    Returns False when the cache cannot be loaded or lacks any key the indexer
+    requires, since the indexer would then rebuild the index from live GitHub.
+    """
+    cached = indexer._load_cached_index(index_cache, math.inf)
+    if cached is None or any(key not in cached for key in indexer.INDEX_CACHE_REQUIRED_KEYS):
+        return False
+    indexer.CACHE_FILE = index_cache
+    # Impl PRs that a tracker lists but the index lacks get their state from a
+    # live lookup. Frozen, they get none and are dropped as unverifiable.
+    indexer.fetch_pr_metadata_by_number = lambda pr_numbers, **_kwargs: {}
+    return True
 
 
 def _collect_batch_timings():
@@ -73,14 +96,33 @@ def main() -> int:
         "--out", type=Path, default=Path("output/replay_analyze.json"),
         help="JSON output path (default: output/replay_analyze.json)"
     )
+    parser.add_argument(
+        "--board-fields", type=Path, default=Path("output/board_fields.json"),
+        help="Board fields output path, gradeable with eval/grade.py (default: output/board_fields.json)"
+    )
+    parser.add_argument(
+        "--frozen", nargs="?", const=indexer.CACHE_FILE, type=Path, metavar="INDEX_CACHE",
+        help="Never use live GitHub: replay on INDEX_CACHE (default: cache/index_cache.json) whatever "
+             "its age, exit if it cannot be loaded, and skip the live state lookup for impl PRs "
+             "missing from the index"
+    )
     args = parser.parse_args()
 
     from nodes.analyze_combined import analyze_combined_node
+    from nodes.snapshot import write_board_fields
 
     cached = load_state_cache(args.state_cache)
     if not cached:
         log(f"No valid state cache at {args.state_cache}", node="replay_analyze", level="ERROR")
         return 1
+
+    index_cache_minutes = 240
+    if args.frozen:
+        if not _freeze_index(args.frozen):
+            log(f"--frozen: cannot load index cache {args.frozen}", node="replay_analyze", level="ERROR")
+            return 1
+        index_cache_minutes = math.inf
+        log(f"Frozen replay on index cache {args.frozen}", node="replay_analyze")
 
     veps = cached.get("veps", [])
     if args.veps:
@@ -108,8 +150,8 @@ def main() -> int:
         # Generous index-cache age: replay should reuse the index written by
         # the paired fetch run (same data for every replayed config) instead
         # of rebuilding it against live GitHub, which would need credentials
-        # and shift the prompts between replay runs.
-        "index_cache_minutes": 240,
+        # and shift the prompts between replay runs. Unbounded when frozen.
+        "index_cache_minutes": index_cache_minutes,
         "mock_analyzed_combined": False,
         "skip_monitoring": False,
         "last_check_times": {},
@@ -156,6 +198,7 @@ def main() -> int:
     with open(args.out, "w") as f:
         json.dump(out, f, indent=2, default=str)
     log(f"Replay results written to {args.out}", node="replay_analyze")
+    write_board_fields(table, updated_veps, args.board_fields)
     return 0
 
 

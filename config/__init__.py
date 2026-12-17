@@ -5,6 +5,7 @@ from .config import (
     ALERT_SUMMARY_USE_LLM,
     ANALYZE_USE_TOOLS,
     EMAIL_RECIPIENTS,
+    ENHANCEMENTS_APPROVER_LOGINS,
     FETCH_INPUT_TOKEN_BUDGET,
     FETCH_INPUT_TOKEN_HARD_CAP,
     FETCH_TOOL_RESULT_MAX_CHARS,
@@ -15,6 +16,7 @@ from .config import (
     LLM_TIMEOUT_HEAVY,
     NODE_MAX_ITERATIONS,
     NODE_MODELS,
+    RELEASE_TEAM_LOGINS,
     VERSION_PROJECT_BOARDS,
 )
 
@@ -33,6 +35,7 @@ from .util import (
     get_llm_settings_for_node,
     get_model_for_node,
     get_project_board_for_version,
+    get_release_team_logins,
     get_tier_for_node,
     is_fastest_model_enabled,
     set_fastest_model,

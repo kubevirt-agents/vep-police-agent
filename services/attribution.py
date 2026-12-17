@@ -4,22 +4,51 @@ Pure, side-effect-free helpers for mapping GitHub PRs to VEP tracking issues.
 Kept separate from services.indexer so the logic stays unit-testable without the
 network / MCP import cost that services.indexer carries.
 
-Attribution rules (WS1 redesign):
+Attribution rules (WS1 redesign, v2):
 - One PR -> at most one VEP, keyed on the VEP's tracking-issue number.
-- Proposal PRs (kubevirt/enhancements): attributed solely by the PR's own
-  explicit tracking-issue reference (see ``extract_tracking_issue``).
-- Impl PRs (kubevirt/kubevirt): a reciprocity model between the PR's
-  self-declared reference and the tracking issue's own enumerated PR list.
-  When only one side speaks it is trusted; on an unreciprocated conflict the
-  PR's own reference wins and the conflict is surfaced (see ``resolve_impl_owner``).
-- Title-based "VEP N" matching is NOT used for attribution: it truncates
-  sub-VEPs (e.g. "VEP 25.1" -> 25) and collides siblings onto one number.
+- Every reference a PR carries is a candidate, in priority order (keyword
+  declarations, then the title, then generic forms). The caller resolves the
+  first candidate that names a real tracker issue, so a garbage declaration
+  (e.g. a "Tracking issue" line pointing at a kubevirt PR number) falls
+  through to the next candidate instead of silently winning (see
+  ``extract_tracking_candidates``).
+- Proposal PRs (kubevirt/enhancements) are attributed by the same reciprocity
+  model as impl PRs: the PR's own reference and the tracker's enumerated PR
+  list. When only one side speaks it is trusted; both sides matching wins; a
+  tracker listing with nothing competing owns a PR that declares nothing (see
+  ``resolve_proposal_pr_ownership``).
+- A tracker timeline's PR lists only count as implementation when they are
+  listings of this cycle's work: PRs under a "Post GA" cleanup stage, under a
+  list the tracker itself disclaims as tracking related work, or under a
+  child-VEP list are cross-references, not owned implementation (see
+  ``parse_enumerated_impl_prs``).
+- A "VEP N" title counts only when the body has no keyword declaration
+  ("Tracking issue: ..."), and only for whole numbers: a sub-VEP title
+  ("VEP 25.1") would truncate to 25 and collide siblings onto one number.
 """
 
 import re
 
 # Literal placeholder left in unfilled PR templates - never a real reference.
 PLACEHOLDER_REF = "<vep_tracking_issue_number>"
+# The enhancements PR template's example tracking link, sometimes left behind
+# when an author deletes only part of its comment. #2 is a PR, not a VEP.
+TEMPLATE_EXAMPLE_REF = r"github\.com/kubevirt/enhancements/pull/2(?!\d)"
+
+_KW_INLINE_PATTERNS = (
+    r"tracking\s+issue[\s:]+#?(\d+)",
+    r"vep\s+tracker[\s:]+#?(\d+)",
+    r"tracker[\s:]+#?(\d+)",
+    r"vep\s+issue[\s:]+#?(\d+)",
+)
+_KW_URL_PATTERN = (
+    r"(?:tracking\s+issue|vep\s+tracker|tracker|vep\s+issue)[\s:]+"
+    r"(?:\S*github\.com/kubevirt/enhancements/(?:issues|pull)/|(?:kubevirt/)?enhancements#)(\d+)"
+)
+_TITLE_PATTERN = r"VEP[- #]*0*(\d+)(?![.\d])"
+_CLOSE_KW_PATTERN = r"(?:fixes|closes)[\s:]+#?(\d+)"
+_ANY_ISSUE_URL_PATTERN = r"github\.com/kubevirt/enhancements/issues/(\d+)"
+_SHORT_FORM_PATTERN = r"(?<![\w/])(?:kubevirt/)?enhancements#(\d+)"
 
 
 def _strip_markdown(text: str) -> str:
@@ -32,79 +61,238 @@ def _strip_markdown(text: str) -> str:
     return re.sub(r"[*`]", "", text or "")
 
 
-def extract_tracking_issue(title: str, body: str) -> int | None:
-    """Return the enhancements tracking-issue number a PR references, or None.
+def _clean_body(body: str | None, strip_emphasis: bool = True) -> str:
+    """Drop HTML comments and template placeholders from a PR or tracker body.
 
-    Priority order (explicit declarations beat generic URL scanning):
-      1. Keyword declaration with inline number:  "Tracking issue: #399"
-      2. Keyword declaration with an issue URL:   "Tracking issue: .../issues/399"
-      3. "VEP N" in the title, whole numbers only (sub-VEPs "VEP N.M" skipped)
-      4. Generic close keyword:                   "closes #399"
-      5. Any enhancements issue URL (least reliable; this is the signal the
-         kubevirt approved-vep bot keys on for implementation PRs)
+    HTML comments are invisible on GitHub and hold the templates' instructions
+    and example links; the enhancements templates put one between a keyword and
+    its value. The literal placeholder and the template's example link are
+    rejected as references.
 
-    Markdown emphasis around keywords is tolerated; the literal
-    ``<vep_tracking_issue_number>`` template placeholder is rejected.
+    Emphasis is stripped for reference extraction (a keyword pattern cannot
+    see past the asterisks of "**Tracking issue**: #5") but kept for the
+    tracker-body section parser, which reads markdown structure (bold section
+    headers) to tell sections apart.
+    """
+    body = re.sub(r"<!--.*?-->", " ", body or "", flags=re.DOTALL)
+    if strip_emphasis:
+        body = _strip_markdown(body)
+    body = body.replace(PLACEHOLDER_REF, " ")
+    return re.sub(TEMPLATE_EXAMPLE_REF, " ", body)
+
+
+def extract_tracking_candidates(title: str, body: str) -> list[int]:
+    """Return every tracking-issue number a PR references, priority-ordered.
+
+    One number per pattern class, in the priority order of
+    ``extract_tracking_issue`` (keyword declarations first, then the title,
+    then generic forms), deduplicated. Keeping every class's number - instead
+    of stopping at the first match - lets the caller fall through to the next
+    candidate when an earlier one does not name a real tracker issue (e.g. a
+    "VEP tracking issue" line pointing at a kubevirt PR number while the title
+    carries the real tracker).
     """
     clean_title = _strip_markdown(title)
-    text = _strip_markdown(f"{title or ''} {body or ''}").replace(PLACEHOLDER_REF, " ")
+    text = _clean_body(f"{title or ''} {body}")
+    candidates: list[int] = []
+
+    def add(num: int) -> None:
+        if num not in candidates:
+            candidates.append(num)
+
     if not text.strip():
-        return None
+        return candidates
 
     # 1. Keyword declaration with an inline number (most intentional).
-    for pattern in (
-        r"tracking\s+issue[\s:]+#?(\d+)",
-        r"vep\s+tracker[\s:]+#?(\d+)",
-        r"tracker[\s:]+#?(\d+)",
-        r"vep\s+issue[\s:]+#?(\d+)",
-    ):
+    for pattern in _KW_INLINE_PATTERNS:
         match = re.search(pattern, text, re.IGNORECASE)
         if match:
-            return int(match.group(1))
+            add(int(match.group(1)))
+            break
 
-    # 2. Keyword declaration followed by an issue URL.
-    match = re.search(
-        r"(?:tracking\s+issue|vep\s+tracker|tracker|vep\s+issue)"
-        r"[\s:]+\S*github\.com/kubevirt/enhancements/issues/(\d+)",
-        text,
-        re.IGNORECASE,
-    )
+    # 2. Keyword declaration followed by an enhancements reference. pull/ is
+    #    accepted because the enhancements template's example links the
+    #    tracking issue that way and authors copy it.
+    match = re.search(_KW_URL_PATTERN, text, re.IGNORECASE)
     if match:
-        return int(match.group(1))
+        add(int(match.group(1)))
 
     # 3. "VEP N" in the title - whole numbers only. The negative lookahead
     #    skips sub-VEPs ("VEP 25.1"), which would otherwise truncate to 25 and
     #    collide the sibling onto the parent VEP.
     if clean_title:
-        match = re.search(r"VEP[- #]*0*(\d+)(?![.\d])", clean_title, re.IGNORECASE)
+        match = re.search(_TITLE_PATTERN, clean_title, re.IGNORECASE)
         if match:
-            return int(match.group(1))
+            add(int(match.group(1)))
 
     # 4. Generic close keywords.
-    match = re.search(r"(?:fixes|closes)[\s:]+#?(\d+)", text, re.IGNORECASE)
+    match = re.search(_CLOSE_KW_PATTERN, text, re.IGNORECASE)
     if match:
-        return int(match.group(1))
+        add(int(match.group(1)))
 
     # 5. Any enhancements issue URL (footnotes/deps possible - last resort).
-    match = re.search(r"github\.com/kubevirt/enhancements/issues/(\d+)", text)
+    match = re.search(_ANY_ISSUE_URL_PATTERN, text)
     if match:
-        return int(match.group(1))
+        add(int(match.group(1)))
 
-    return None
+    # 6. Any short-form reference. The lookbehind skips other orgs' repos
+    #    ("kubernetes/enhancements#N" is a KEP, not a VEP).
+    match = re.search(_SHORT_FORM_PATTERN, text)
+    if match:
+        add(int(match.group(1)))
+
+    return candidates
+
+
+def extract_tracking_issue(title: str, body: str) -> int | None:
+    """Return the enhancements tracking-issue number a PR references, or None.
+
+    The highest-priority candidate (see ``extract_tracking_candidates``).
+    Callers that know the set of real tracker issues should resolve the full
+    candidate list instead, so a garbage first candidate can fall through.
+    """
+    candidates = extract_tracking_candidates(title, body)
+    return candidates[0] if candidates else None
+
+
+# ---- Section-aware tracker-body enumeration ----
+#
+# Tracker bodies list PRs under a "Timeline" of stage checklists, and not
+# every linked PR is implementation work of the current cycle. The state
+# machine below tracks, line by line, which parts of the body speak for the
+# tracker itself:
+
+# A "Post GA" stage checklist item or heading: PRs listed under it are
+# post-release cleanup (e.g. code to remove once the feature is GA), never
+# current-cycle implementation.
+_POST_GA_STAGE = re.compile(
+    r"^\s*(?:[-*]|\d+\.)?\s*\[[ xX]*\]\s*post[- ]?ga\b", re.IGNORECASE
+)
+_POST_GA_HEADING = re.compile(r"^\s*#{1,6}\s*post[- ]?ga\b", re.IGNORECASE)
+# Any other stage checklist item (Alpha/Beta/GA/Stable) or a section header
+# ends the Post GA section.
+_OTHER_STAGE = re.compile(
+    r"^\s*(?:[-*]|\d+\.)?\s*\[[ xX]*\]\s*(?:alpha|beta|ga|stable)\b", re.IGNORECASE
+)
+_SECTION_HEADER = re.compile(r"^\s*(?:#{1,6}\s+\S|\*\*[^*]+\*\*)")
+# A "VEP PRs" / "Code PRs" / "Docs PRs" line opens a PR-list section; a
+# disclaimer found inside one marks the whole section's list as not speaking
+# for the tracker.
+_PRS_SECTION = re.compile(r"\b(?:VEP|Code|Docs)\s+PRs\b", re.IGNORECASE)
+# A list the tracker itself labels as belonging to child VEPs: the parent
+# lists the children's PRs for context, it does not own them.
+_CHILD_VEP_PRS = re.compile(r"child(?:ren)?\s+veps?\s+prs", re.IGNORECASE)
+# A tracker's own disclaimer that a list only "tracks related work" or "does
+# not establish" scope: only a PR's own declaration counts for it.
+_RELATED_DISCLAIMER = re.compile(r"tracks related work|does not establish", re.IGNORECASE)
+
+_IMPL_URL_PATTERN = re.compile(r"kubevirt/kubevirt/pull/(\d+)")
+_PROP_URL_PATTERN = re.compile(r"kubevirt/enhancements/pull/(\d+)")
+
+
+def _enumerate_tracker_prs(
+    issue_body: str | None,
+) -> tuple[set[int], set[int], set[int], set[int]]:
+    """Split a tracker body's PR listings into owned and cross-referenced.
+
+    Returns ``(impl, impl_excluded, proposal, proposal_excluded)`` where the
+    plain sets are the kubevirt / enhancements PR numbers the tracker lists as
+    its own work, and the ``_excluded`` sets are the numbers it lists as
+    cross-references (Post GA cleanup, disclaimed related-work lists, child
+    VEP PRs). Callers that surface "related" PRs want both sets; ownership
+    only wants the plain ones.
+    """
+    text = _clean_body(issue_body, strip_emphasis=False)
+    impl: set[int] = set()
+    impl_excluded: set[int] = set()
+    proposal: set[int] = set()
+    proposal_excluded: set[int] = set()
+    buckets: list[dict[str, set[int]]] = []
+    current: dict[str, set[int]] | None = None
+    post_ga = False
+    child_list = False
+
+    for line in text.splitlines():
+        if _POST_GA_STAGE.match(line) or _POST_GA_HEADING.match(line):
+            post_ga, current, child_list = True, None, False
+            continue
+        if _OTHER_STAGE.match(line) or _SECTION_HEADER.match(line):
+            post_ga, current, child_list = False, None, False
+        if _CHILD_VEP_PRS.search(line):
+            child_list = True
+            continue
+        if _PRS_SECTION.search(line):
+            current = {"impl": set(), "proposal": set()}
+            buckets.append(current)
+            child_list = False
+        elif _RELATED_DISCLAIMER.search(line) and current is not None:
+            # "Inclusion here tracks related work and does not establish
+            # scope": the disclaimer annotates the PR list it sits in, so the
+            # whole section's PRs are cross-references.
+            current["disclaimed"] = True
+            continue
+
+        impl_nums = {int(n) for n in _IMPL_URL_PATTERN.findall(line)}
+        prop_nums = {int(n) for n in _PROP_URL_PATTERN.findall(line)}
+        if not (impl_nums or prop_nums):
+            continue
+        if post_ga or child_list:
+            impl_excluded |= impl_nums
+            proposal_excluded |= prop_nums
+            continue
+        impl |= impl_nums
+        proposal |= prop_nums
+        if current is not None:
+            current["impl"] |= impl_nums
+            current["proposal"] |= prop_nums
+
+    for bucket in buckets:
+        if bucket.get("disclaimed"):
+            impl -= bucket["impl"]
+            proposal -= bucket["proposal"]
+            impl_excluded |= bucket["impl"]
+            proposal_excluded |= bucket["proposal"]
+    return impl, impl_excluded, proposal, proposal_excluded
 
 
 def parse_enumerated_impl_prs(issue_body: str) -> set[int]:
-    """Return kubevirt/kubevirt PR numbers a tracking issue body enumerates.
+    """Return kubevirt/kubevirt PR numbers a tracking issue enumerates.
 
-    Matches full kubevirt/kubevirt pull URLs only (the form issues use to list
-    their implementation PRs). Enhancements PR URLs and bare ``#N`` references
-    are intentionally ignored: the former are proposal PRs, the latter are
-    ambiguous within an enhancements-repo issue.
+    Matches full kubevirt/kubevirt pull URLs (the form issues use to list
+    their implementation PRs) in the parts of the body that speak for the
+    tracker itself. PRs under a Post GA cleanup stage, under a list the
+    tracker disclaims as tracking related work, or under a child-VEP list are
+    cross-references and are excluded - they are surfaced as "related" via
+    ``_enumerate_tracker_prs`` instead. Enhancements PR URLs and bare ``#N``
+    references are intentionally ignored: the former are proposal PRs, the
+    latter are ambiguous within an enhancements-repo issue.
     """
-    if not issue_body:
-        return set()
-    text = _strip_markdown(issue_body)
-    return {int(m) for m in re.findall(r"kubevirt/kubevirt/pull/(\d+)", text)}
+    impl, _, _, _ = _enumerate_tracker_prs(issue_body)
+    return impl
+
+
+def parse_enumerated_proposal_prs(issue_body: str) -> set[int]:
+    """Return kubevirt/enhancements PR numbers a tracking issue enumerates.
+
+    Full enhancements pull URLs only (the "Enhancement link" section and the
+    timeline's "VEP PRs" checklists), with the same cross-reference
+    exclusions as ``parse_enumerated_impl_prs`` - in particular a "Child VEP
+    PRs" sub-list names the children's proposal PRs, not the tracker's own.
+    """
+    _, _, proposal, _ = _enumerate_tracker_prs(issue_body)
+    return proposal
+
+
+def split_enumerated_impl_prs(issue_body: str) -> tuple[set[int], set[int]]:
+    """Split a tracker's kubevirt PR listings into listed and cross-referenced.
+
+    Returns ``(listed, cross_referenced)``: the PRs the tracker lists as its
+    own work, and the ones it lists as cross-references (Post GA cleanup,
+    disclaimed related-work lists, child-VEP lists). Both together are the
+    PRs "related" to the tracker; only the first set can own a PR.
+    """
+    impl, impl_excluded, _, _ = _enumerate_tracker_prs(issue_body)
+    return impl, impl_excluded
 
 
 def resolve_impl_owner(
@@ -149,9 +337,79 @@ def resolve_impl_owner(
     return None, False                      # unlinked
 
 
+def _resolve_ownership(
+    issue_bodies_by_id: dict[int, str],
+    pr_self_refs: dict[int, int | None],
+    parse_enumerated_prs,
+    known_issues: set[int] | None = None,
+    pr_candidates: dict[int, list[int]] | None = None,
+) -> dict[int, tuple[int | None, bool]]:
+    """Shared reciprocity core behind impl and proposal ownership resolution.
+
+    Args:
+        issue_bodies_by_id: in-scope tracking-issue id -> issue body text.
+        pr_self_refs: PR number -> the PR's declared tracking-issue reference
+            (the highest-priority candidate), or None. PRs with no self-ref
+            info at all can be omitted - they are still resolved via the
+            enumerated-issues map alone.
+        parse_enumerated_prs: section-aware body parser (impl or proposal).
+        known_issues: the numbers of tracker issues that exist, when the
+            caller knows them. Given, a PR's self-ref is the first candidate
+            naming a known issue (a declaration pointing at a non-issue, e.g.
+            a kubevirt PR number, is not a declaration), and a declaration
+            naming a real tracker that is not on this board blocks enum-only
+            ownership: the PR is related to the enumerating trackers, never
+            owned by them.
+        pr_candidates: PR number -> all its reference candidates, in priority
+            order (see ``extract_tracking_candidates``). Falls back to the
+            single stored self-ref for PRs without candidates (e.g. a cached
+            index built before candidates were stored).
+
+    Returns:
+        dict mapping every PR number in ``pr_self_refs`` and/or enumerated by
+        an issue body to ``(owner_issue_id | None, conflict)``.
+    """
+    in_scope_issues = set(issue_bodies_by_id.keys())
+    if known_issues is not None and not known_issues:
+        # An empty issue index means the caller does not know the tracker
+        # issues (e.g. an empty test context), not that none exist: fall back
+        # to the legacy resolution rather than dropping every self-ref.
+        known_issues = None
+    enumerated_by_pr: dict[int, set[int]] = {}
+    for issue_id, body in issue_bodies_by_id.items():
+        for pr_num in parse_enumerated_prs(body):
+            enumerated_by_pr.setdefault(pr_num, set()).add(issue_id)
+
+    all_pr_numbers = set(pr_self_refs.keys()) | set(enumerated_by_pr.keys())
+    ownership: dict[int, tuple[int | None, bool]] = {}
+    for pr_num in all_pr_numbers:
+        candidates = list((pr_candidates or {}).get(pr_num) or ())
+        stored = pr_self_refs.get(pr_num)
+        if stored is not None and stored not in candidates:
+            candidates.append(stored)
+        enum = enumerated_by_pr.get(pr_num, set())
+
+        if known_issues is None:
+            self_ref = candidates[0] if candidates else None
+            if self_ref is not None and self_ref not in in_scope_issues:
+                self_ref = None
+        else:
+            self_ref = next((c for c in candidates if c in known_issues), None)
+            if self_ref is not None and self_ref not in in_scope_issues:
+                # The PR names a real tracker outside this release's board:
+                # it is related to whatever board tracker enumerates it,
+                # never owned by it.
+                ownership[pr_num] = (None, bool(enum))
+                continue
+        ownership[pr_num] = resolve_impl_owner(self_ref, enum)
+    return ownership
+
+
 def resolve_impl_pr_ownership(
     issue_bodies_by_id: dict[int, str],
     pr_self_refs: dict[int, int | None],
+    known_issues: set[int] | None = None,
+    pr_candidates: dict[int, list[int]] | None = None,
 ) -> dict[int, tuple[int | None, bool]]:
     """Resolve the single owning VEP for a batch of implementation PRs.
 
@@ -163,33 +421,30 @@ def resolve_impl_pr_ownership(
     same impl PR appearing on two different tracking issues because each
     issue's body happens to link it).
 
-    Args:
-        issue_bodies_by_id: in-scope tracking-issue id -> issue body text.
-            Used to build the global "which issues enumerate this PR" map
-            (see ``parse_enumerated_impl_prs``).
-        pr_self_refs: impl PR number -> the PR's own declared tracking-issue
-            reference, or None if the PR declares nothing in scope. PRs with
-            no self-ref info at all (not present in the caller's PR index)
-            should simply be omitted from this dict - they are still resolved
-            below via the enumerated-issues map alone.
-
-    Returns:
-        dict mapping every PR number that appears in ``pr_self_refs`` and/or
-        is enumerated by an issue body, to ``(owner_issue_id | None,
-        conflict)`` per ``resolve_impl_owner``'s semantics.
+    See ``_resolve_ownership`` for the arguments.
     """
-    in_scope_issues = set(issue_bodies_by_id.keys())
-    enumerated_by_pr: dict[int, set[int]] = {}
-    for issue_id, body in issue_bodies_by_id.items():
-        for pr_num in parse_enumerated_impl_prs(body):
-            enumerated_by_pr.setdefault(pr_num, set()).add(issue_id)
+    return _resolve_ownership(
+        issue_bodies_by_id, pr_self_refs, parse_enumerated_impl_prs,
+        known_issues=known_issues, pr_candidates=pr_candidates,
+    )
 
-    all_pr_numbers = set(pr_self_refs.keys()) | set(enumerated_by_pr.keys())
-    ownership: dict[int, tuple[int | None, bool]] = {}
-    for pr_num in all_pr_numbers:
-        self_ref = pr_self_refs.get(pr_num)
-        if self_ref not in in_scope_issues:
-            self_ref = None
-        enumerating = enumerated_by_pr.get(pr_num, set()) & in_scope_issues
-        ownership[pr_num] = resolve_impl_owner(self_ref, enumerating)
-    return ownership
+
+def resolve_proposal_pr_ownership(
+    issue_bodies_by_id: dict[int, str],
+    pr_self_refs: dict[int, int | None],
+    known_issues: set[int] | None = None,
+    pr_candidates: dict[int, list[int]] | None = None,
+) -> dict[int, tuple[int | None, bool]]:
+    """Resolve the single owning VEP for a batch of proposal PRs.
+
+    Proposal PRs follow the same reciprocity model as implementation PRs:
+    the PR's own tracking-issue reference and the tracker's enumerated
+    proposal-PR list. Both sides matching wins, the PR's own declaration
+    beats a foreign listing, and a tracker listing with nothing competing
+    owns a PR that declares nothing (an unfilled template whose only link is
+    the tracker's own list).
+    """
+    return _resolve_ownership(
+        issue_bodies_by_id, pr_self_refs, parse_enumerated_proposal_prs,
+        known_issues=known_issues, pr_candidates=pr_candidates,
+    )
