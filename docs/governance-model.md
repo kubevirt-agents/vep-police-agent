@@ -79,7 +79,9 @@ VEP PRs, not against whether a proposal PR is currently open:
 - Leftover hygiene from landed work - missing labels on the tracking issue,
   stale status fields, the VEP still sitting on the board after completion -
   is a cleanup note (at most "watch"), not needs-attention, once the
-  targeted stage has landed.
+  targeted stage has landed and a current-cycle VEP PR merged by VEP
+  Freeze. Past the freeze, a VEP with no current-cycle VEP PR merged and
+  no exception missed it - a violation, not leftover hygiene.
 
 ### Scope
 
@@ -152,7 +154,7 @@ The computed bands, by phase:
 | OUT of scope | GREEN |
 | Implementation: no impl PRs from 60% of the phase | RED |
 | Implementation: impl PR blocked on the author 14+ days within 30 days of Code Freeze | RED |
-| Implementation: impl work active on a design that never merged (missed VEP Freeze) | RED |
+| Past VEP Freeze (any later phase, Code Freeze window included): no VEP PR merged by VEP Freeze and no exception - outranks the freeze-window rows | RED |
 | Implementation: impl PRs waiting on maintainers, no engagement for four weeks (14 days near a freeze) | RED |
 | Implementation: open impl PRs with a named next actor | YELLOW |
 | Implementation: not started in the first quarter of the phase | GREEN |

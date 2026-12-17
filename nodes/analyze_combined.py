@@ -45,6 +45,7 @@ from services.urgency import (
     WATCH,
     compute_urgency,
     days_to_next_freeze,
+    vep_freeze_facts,
 )
 from services.utils import log
 from state import PRInfo, RelatedVEP, VEPState
@@ -304,13 +305,18 @@ def _apply_all_merged_shortcut(vep, release_phase: str, boundary: ReleaseBoundar
     Mirrors the pre-attention-contract "fully landed" shortcut: regardless of
     what the LLM (or fallback) guessed, a VEP with no open current-release
     implementation PRs is on track. No-op during design phase (impl PRs are
-    irrelevant there) or when there's no attention assessment yet. Returns
-    whether the level was reset; a reset replaces any recorded LLM move with
-    a SETTLED one so the move counters stay honest.
+    irrelevant there), when there's no attention assessment yet, or when an
+    in-scope VEP missed VEP Freeze (no current-cycle VEP PR merged and no
+    exception - a violation however the impl PRs stand; out-of-scope VEPs
+    compute ok via the scope cap and the violation does not apply to them).
+    Returns whether the level was reset; a reset replaces any recorded LLM
+    move with a SETTLED one so the move counters stay honest.
     """
     if release_phase == "design":
         return False
     if not hasattr(vep, 'analysis') or not vep.analysis or not vep.analysis.get("attention"):
+        return False
+    if vep_freeze_facts(vep).missed_vep_freeze and vep.scope != "out":
         return False
 
     effective_prs = _classify_effective_impl_prs(vep, boundary)
@@ -1023,10 +1029,13 @@ impl PRs only to infer the targeted stage; full implementation_prs are intention
 stripped from VEP data during design phase.
 
 Outside the design phase, for VEPs where ALL current-release implementation PRs are
-merged (or the VEP itself is merged / we are past the relevant freeze):
+merged (or the VEP itself is merged / we are past the relevant freeze - except
+a missed VEP Freeze, below):
 attention_level = "ok" - these VEPs are on track or fully landed. An open impl PR with
 blocking labels, or stalled for months with bot-only activity, means the work is NOT
-landed - such a VEP is at least "watch".
+landed - such a VEP is at least "watch". An in-scope VEP that missed VEP Freeze
+(past the freeze, no current-cycle VEP PR merged, no exception) is never on track
+however its impl PRs stand - keep its computed level, never SETTLE such a VEP.
 
 For ALL VEPs:
 9. Generate alerts for issues needing attention.

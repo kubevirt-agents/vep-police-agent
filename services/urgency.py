@@ -20,15 +20,17 @@ Bands (plan item 6, Addendum 2026-11-30 accepted):
   nothing merged this cycle): needs_attention once half the phase is gone
   and the owner has been inactive 21+ days, watch while the owner is
   active.
+- past the design phase: VEP Freeze passed with no current-cycle VEP PR
+  merged and no exception, whatever the implementation state (missed VEP
+  Freeze) - inside the Code Freeze window too.
 - implementation phase: no impl PRs from 60% of the phase; blocked on the
-  author 14+ days within 30 days of Code Freeze; impl work on a design
-  that never merged (missed VEP Freeze).
+  author 14+ days within 30 days of Code Freeze.
 - inside the Code Freeze window: open impl PRs without a merge route and
   without an exception are needs_attention, merge-routed ones watch.
 """
 
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from services.indexer import is_blocking_label, is_bot_login
 from services.release_membership import classify_prs_by_release
@@ -204,6 +206,46 @@ class PRWaitFacts:
         return (now - max(events)).days if events else None
 
 
+class VEPFreezeFacts(NamedTuple):
+    """The VEP-Freeze compliance facts of one VEP."""
+
+    ef_passed: bool
+    has_exception: bool
+    current_proposal_merged: bool
+
+    @property
+    def missed_vep_freeze(self) -> bool:
+        """VEP Freeze passed with no current-cycle VEP PR merged and no
+        freeze exception - a policy violation, whatever the implementation
+        state."""
+        return (self.ef_passed and not self.current_proposal_merged
+                and not self.has_exception)
+
+
+def vep_freeze_facts(vep, cycle_start_date: date | None = None) -> VEPFreezeFacts:
+    """One derivation of the VEP-Freeze compliance facts, shared by the
+    urgency bands (VEPFacts) and the analysis-side all-merged shortcut.
+
+    `cycle_start_date` is None when the caller has no phase facts (the
+    shortcut): fetch already limits enhancement_prs to current-cycle merges
+    there, so every merged entry counts.
+    """
+    context = getattr(vep, "context", None)
+    deadline = (context.deadline if context else None) or {}
+    exceptions = (context.exceptions if context else None) or {}
+    proposals = [p for p in (getattr(vep, "enhancement_prs", None) or [])
+                 if p.state == "merged" and p.merged_at]
+    current_merged = bool(proposals) and (
+        cycle_start_date is None
+        or any((_parse_dt(p.merged_at) or datetime.min.replace(tzinfo=UTC)).date()
+               >= cycle_start_date for p in proposals))
+    return VEPFreezeFacts(
+        ef_passed=bool(deadline.get("ef_passed")),
+        has_exception=(bool(exceptions.get("exception_issue_number"))
+                       or bool(getattr(vep, "exceptions", None))),
+        current_proposal_merged=current_merged)
+
+
 class VEPFacts:
     """The per-VEP inputs of the level computation."""
 
@@ -216,13 +258,10 @@ class VEPFacts:
 
         proposals = list(getattr(vep, "enhancement_prs", None) or [])
         self.open_proposals = [PRWaitFacts(p, now) for p in proposals if p.state == "open"]
-        self.merged_proposals = [p for p in proposals if p.state == "merged" and p.merged_at]
-        cycle_start = phase_facts.get("cycle_start_date")
-        self.current_proposal_merged = bool(self.merged_proposals) and (
-            cycle_start is None
-            or any((_parse_dt(p.merged_at) or datetime.min.replace(tzinfo=UTC)).date()
-                   >= cycle_start for p in self.merged_proposals)
-        )
+        freeze = vep_freeze_facts(vep, phase_facts.get("cycle_start_date"))
+        self.current_proposal_merged = freeze.current_proposal_merged
+        self.has_exception = freeze.has_exception
+        self.missed_vep_freeze = freeze.missed_vep_freeze
 
         impl_prs = list(getattr(vep, "implementation_prs", None) or [])
         effective = impl_prs
@@ -254,13 +293,6 @@ class VEPFacts:
         # the freeze the band escalates for is satisfied, so it stays watch.
         self.silent_band_needs = (self.silent_effective and self.near_freeze
                                   and not (phase == "design" and self.current_proposal_merged))
-
-        context = getattr(vep, "context", None)
-        deadline = (context.deadline if context else None) or {}
-        exceptions = (context.exceptions if context else None) or {}
-        self.ef_passed = bool(deadline.get("ef_passed"))
-        self.has_exception = bool(exceptions.get("exception_issue_number")) \
-            or bool(getattr(vep, "exceptions", None))
 
         post_freeze = getattr(vep, "post_freeze", None)
         self.in_code_freeze = bool(post_freeze and getattr(post_freeze, "in_code_freeze", False))
@@ -350,6 +382,13 @@ def compute_urgency(vep, phase: str, phase_facts: dict[str, Any], boundary=None,
 def _phase_attention(facts: VEPFacts, phase: str, staleness_days) -> dict[str, Any]:
     if phase == "design":
         return _design_attention(facts, phase, staleness_days)
+    # The missed-freeze violation is implementation-blind, so it must
+    # precede the freeze and development bands, which read impl state.
+    if facts.missed_vep_freeze:
+        return _attention(NEEDS_ATTENTION,
+                          [_reason("compliance", "No VEP PR merged this cycle and VEP Freeze passed without an exception.")],
+                          "No VEP PR merged by VEP Freeze and no exception on record.",
+                          "release team to check the freeze exception path", staleness_days, phase)
     if facts.in_code_freeze:
         return _freeze_attention(facts, phase, staleness_days)
     return _development_attention(facts, phase, staleness_days)
@@ -504,12 +543,6 @@ def _development_attention(facts: VEPFacts, phase: str, staleness_days) -> dict[
                           [_reason("coverage", "No implementation PRs yet.")],
                           "No implementation PRs yet.",
                           "owner to open implementation PRs", staleness_days, phase)
-
-    if facts.ef_passed and not facts.merged_proposals:
-        return _attention(NEEDS_ATTENTION,
-                          [_reason("compliance", "Implementation active on a design that missed VEP Freeze.")],
-                          "Implementation work on an unmerged design.",
-                          "release team to check the freeze exception path", staleness_days, phase)
 
     # A PR stuck on the reviewers with no maintainer engagement escalates
     # even when another PR of the same VEP is the author's to advance.
