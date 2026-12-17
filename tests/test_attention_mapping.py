@@ -45,7 +45,7 @@ def _vep(analysis=None, **kwargs):
         "enhancement_prs": [],
         "compliance": SimpleNamespace(tracker_closed=False, prs_linked=True, labels_valid=True),
         "activity": SimpleNamespace(days_since_update=1, review_lag_days=None),
-        "context": SimpleNamespace(deadline={}),
+        "context": SimpleNamespace(deadline={}, exceptions={}),
         "current_milestone": SimpleNamespace(promotion_phase="Net New", status="Tracked"),
     }
     defaults.update(kwargs)
@@ -117,11 +117,15 @@ class TestStatusComment:
 
 class TestAllMergedShortcut:
     def test_all_merged_and_past_freeze_forces_ok(self):
+        # The VEP PR merged this cycle, so past the freeze the force-ok is
+        # legitimate; without it (and no exception) the missed-freeze red
+        # survives the shortcut.
         vep = _vep(
             analysis={"attention": _attention("needs_attention")},
+            enhancement_prs=[SimpleNamespace(state="merged", merged_at=datetime.now(UTC))],
             implementation_prs=[SimpleNamespace(state="merged"), SimpleNamespace(state="closed")],
             compliance=SimpleNamespace(tracker_closed=True),
-            context=SimpleNamespace(deadline={"ef_passed": True, "cf_passed": True}),
+            context=SimpleNamespace(deadline={"ef_passed": True, "cf_passed": True}, exceptions={}),
         )
         _apply_all_merged_shortcut(vep, "development", None)
         assert vep.analysis["attention"]["attention_level"] == "ok"

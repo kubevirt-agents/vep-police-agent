@@ -508,6 +508,22 @@ class TestDevelopmentPhase:
         vep = _vep(implementation_prs=[impl], deadline={"ef_passed": True})
         assert _level(vep, phase="development")["attention_level"] == "needs_attention"
 
+    @pytest.mark.parametrize("exception,merged_design,expected", [
+        (False, False, "needs_attention"),
+        (True, False, "ok"),
+        (False, True, "ok"),
+    ])
+    def test_missed_vep_freeze_after_ef_early_in_phase(self, exception, merged_design, expected):
+        # Past VEP Freeze a VEP with no current-cycle merge and no exception
+        # is a violation however the implementation stands, so the red fires
+        # even early in the phase; an exception or a merged design keeps the
+        # normal early-phase band.
+        proposals = [_pr(7214, state="merged", merged_at=_ago(10))] if merged_design else []
+        vep = _vep(enhancement_prs=proposals, deadline={"ef_passed": True},
+                   exceptions={"exception_issue_number": 7999} if exception else {})
+        attention = _level(vep, phase="development", fraction=0.1)
+        assert attention["attention_level"] == expected
+
 
 class TestFreezeWindow:
     def _post_freeze(self, blocked, eligible):
@@ -528,6 +544,20 @@ class TestFreezeWindow:
         vep = _vep(post_freeze=self._post_freeze([7303], []),
                    exceptions={"exception_issue_number": 7999})
         assert _level(vep, phase="stabilization")["attention_level"] == "watch"
+
+    @pytest.mark.parametrize("exception,expected", [
+        (False, "needs_attention"),
+        (True, "watch"),
+    ])
+    def test_missed_vep_freeze_outranks_the_freeze_window_bands(self, exception, expected):
+        # VEP Freeze passed with no current-cycle VEP PR merged: the
+        # violation is implementation-blind, so even a merge-routed impl PR
+        # cannot cap it at watch - only a freeze exception can.
+        vep = _vep(deadline={"ef_passed": True},
+                   exceptions={"exception_issue_number": 7999} if exception else {},
+                   post_freeze=self._post_freeze([], [7304]))
+        attention = _level(vep, phase="stabilization")
+        assert attention["attention_level"] == expected
 
 
 class TestDeterministicNextStepForm:
