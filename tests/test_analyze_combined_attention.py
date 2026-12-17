@@ -343,6 +343,45 @@ def test_compute_failure_renders_a_visible_watch(monkeypatch):
     assert any("failed" in r["text"].lower() for r in attention["attention_reasons"])
 
 
+def test_impl_blocked_move_rejected_in_design():
+    # Design phase, no proposals: the computed level is watch. Implementation
+    # never sets the level before VEP Freeze, so an IMPL_BLOCKED escalation
+    # is rejected back to the computed level without hysteresis memory.
+    vep = _make_vep(15, "vep-0015")
+    llm_response = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
+        tracking_issue_id=15,
+        attention=VEPAttention(attention_level=AttentionLevel.NEEDS_ATTENTION,
+                               health_summary="Implementation blocked.",
+                               phase="design",
+                               level_move_reason="IMPL_BLOCKED"),
+    )])
+    context = {**_indexed_context(), "release_phase": "design"}
+
+    with patch("nodes.analyze_combined.create_indexed_context", return_value=context), \
+         patch("nodes.analyze_combined.invoke_llm_check", side_effect=_llm(llm_response)):
+        analyze_combined_node({"veps": [vep], "last_check_times": {}})
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "watch"
+    assert attention.get("level_move") is None
+
+
+def test_impl_blocked_move_applies_in_development():
+    vep = _make_vep(16, "vep-0016")
+    llm_response = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
+        tracking_issue_id=16,
+        attention=VEPAttention(attention_level=AttentionLevel.NEEDS_ATTENTION,
+                               health_summary="Implementation blocked.",
+                               phase="development",
+                               level_move_reason="IMPL_BLOCKED"),
+    )])
+    _run([vep], llm_response)
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "needs_attention"
+    assert attention["level_move"] == {"direction": 1, "reason_code": "IMPL_BLOCKED", "applied": True}
+
+
 def test_all_merged_shortcut_reset_records_a_settled_move():
     # Development phase, impl PRs all merged: the computed level is ok, the
     # LLM escalates one step to watch, then the landed shortcut resets it

@@ -1,7 +1,8 @@
-"""Tests for the design-phase impl_pr_summary guard data.
+"""Tests for the design-phase impl_pr_summary data.
 
-The "Already-designed and landed work" rule requires impl PR blockers to stay
-visible during the design phase even though full implementation_prs are
+Implementation never affects the level before VEP Freeze, but the cycle's
+targeted stage is inferred from impl PR titles, so the compact summary keeps
+them visible during the design phase even though full implementation_prs are
 stripped from the LLM context. These tests pin:
 - blocking-label classification,
 - the compact summary shape (labels, staleness, bot-only activity flag),
@@ -70,8 +71,8 @@ def _make_vep(impl_prs: list[PRInfo]) -> VEPInfo:
 
 
 def test_blocking_labels_cover_dco_and_lifecycle():
-    """The blocked-implementation guard must see failing DCO and lifecycle
-    labels as blockers, not only holds, rebase and rotten."""
+    """The summary must mark failing DCO and lifecycle labels as blockers,
+    not only holds, rebase and rotten."""
     dco = _make_pr(101, labels=["dco-signoff: no", "sig/compute"])
     stale = _make_pr(102, labels=["lifecycle/stale"])
     healthy = _make_pr(103, labels=["lgtm", "approved", "size/L"])
@@ -210,8 +211,9 @@ def test_design_phase_swaps_impl_prs_for_summary():
     assert summary[0]["recent_activity_bot_only"] is True
     assert summary[0]["waiting_on"] == "reviewers"
     assert summary[0]["waiting_days"] == 88
-    # The guard text must be present in the prompt the model receives.
-    assert "BLOCKED IMPL" in captured["user_prompt"]
+    # The prompt must teach stage inference from the summary, never an
+    # implementation-blocked level move during design.
+    assert "BLOCKED IMPL" not in captured["user_prompt"]
     assert "STAGE GAP" in captured["user_prompt"]
 
 

@@ -11,6 +11,8 @@ cited in test data only).
 
 from datetime import UTC, datetime
 
+import pytest
+
 import nodes.analyze_combined as analyze_module
 import nodes.fetch_veps as fetch_veps_module
 import services.graphql_client as graphql_module
@@ -290,7 +292,8 @@ def _statements(raw):
 
 
 def _vep(tracking_issue_id, status="open", milestone_status="unset", body="",
-         statements=(), owner="someone", impl_prs=(), target_stage_board=None):
+         statements=(), owner="someone", impl_prs=(), target_stage_board=None,
+         enhancement_prs=()):
     """A minimal VEPInfo carrying the inputs the scope rules read."""
     from datetime import timedelta
 
@@ -319,12 +322,13 @@ def _vep(tracking_issue_id, status="open", milestone_status="unset", body="",
         activity=VEPActivity(last_activity=datetime.now(UTC), days_since_update=1),
         tracking_issue=None,
         implementation_prs=list(impl_prs),
+        enhancement_prs=list(enhancement_prs),
         owner_statements=list(statements),
         board_fields={"body": body, "fields": {}},
     )
 
 
-def _pr(number, state="open", merged_at=None, title="Impl PR"):
+def _pr(number, state="open", merged_at=None, title="Impl PR", conversation=None):
     from state import PRInfo
 
     return PRInfo(
@@ -333,6 +337,7 @@ def _pr(number, state="open", merged_at=None, title="Impl PR"):
         state=state, created_at=datetime(2026, 10, 1, tzinfo=UTC),
         updated_at=datetime(2026, 11, 1, tzinfo=UTC), author="dev",
         merged_at=merged_at,
+        conversation=conversation or {},
     )
 
 
@@ -583,6 +588,39 @@ def test_owner_silent_band_edges():
     young_ping = fetch_veps_module._detect_pending_ping(young, {"keinsword"}, _askers(), NOW)
     assert fetch_veps_module._owner_silent(young_ping, deadlines, NOW) is False
     assert fetch_veps_module._owner_silent_band(False, deadlines, NOW) is None
+
+
+@pytest.mark.parametrize("asked_at,still_pending", [
+    ("2026-10-26T09:43:20Z", False),  # predates the 11-20 merge: answered by it
+    ("2026-11-21T09:43:20Z", True),   # postdates the merge: stands
+])
+def test_merged_proposal_answers_only_asks_that_predate_it(asked_at, still_pending):
+    # A VEP PR merged after the ask answers it - the merged proposal is the
+    # outcome the ask pressed for.
+    vep = _vep(359, statements=[
+        _comment("fossedihelm", asked_at,
+                 "@someone Can you adjust the issue description linking the correct PRs?"),
+    ], enhancement_prs=[
+        _pr(542, state="merged", merged_at=datetime(2026, 11, 20, tzinfo=UTC),
+            title="VEP 359: beta update"),
+    ])
+    fetch_veps_module._apply_tracker_scope_signals(
+        vep, V1_11, None, 0, V1_11_DEADLINES, now=NOW)
+    assert (vep.pending_ping is not None) is still_pending
+
+
+@pytest.mark.parametrize("release_phase,cr_on_impl,expected", [
+    ("design", True, False),      # impl PRs never silence during design
+    ("development", True, True),  # outside design they still count
+    ("design", False, True),      # proposal PRs count in design too
+])
+def test_change_request_silence_ignores_impl_prs_in_design(release_phase, cr_on_impl, expected):
+    cr_pr = _pr(19565, conversation={
+        "waiting_reason": "unaddressed change request", "waiting_days": 30})
+    vep = _vep(359, impl_prs=[cr_pr] if cr_on_impl else [],
+               enhancement_prs=[] if cr_on_impl else [cr_pr])
+    assert fetch_veps_module._owner_silent_via_change_request(
+        vep, V1_11_DEADLINES, NOW, release_phase=release_phase) is expected
 
 
 # --- Owner intent -------------------------------------------------------------
