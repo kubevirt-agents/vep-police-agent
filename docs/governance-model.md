@@ -20,8 +20,9 @@ criteria the VEP promised; policy violations.
 ## Release cycle phases
 
 Phases are derived from named, reliable freeze dates. `cycle_start` is the
-**previous release's Code Freeze** - the phase clock, not a PR-membership
-boundary (the previous release branch takes merges until GA).
+**previous release's Code Freeze** - the phase clock and the PR-membership
+boundary (a VEP PR merged after it belongs to this cycle; the previous
+release branch takes merges until GA).
 
 | Phase | Window | Focus |
 |---|---|---|
@@ -50,30 +51,31 @@ urgent at 90% through Implementation than at 10%.
 | Stabilization | impl merged or on a freeze merge route and awaiting merge; docs/tests landing | impl open without a freeze merge route (won't make it); no exception requested |
 | Any | reviews addressed, activity recent | stale / going-nowhere; negative reviewer sentiment |
 
-### Already-designed and landed work
+### Carry-over and landed work
 
 The playbook rows above describe a VEP moving through the cycle. A VEP can
 also be nearly done, or fully done, relative to this cycle's target when the
-cycle starts (graduations, carry-overs). Judge those against the targeted
-stage, not against whether a proposal PR is currently open:
+cycle starts (graduations, carry-overs). Judge those against the cycle's
+VEP PRs, not against whether a proposal PR is currently open:
 
-- "Proposal PR exists & under review" includes proposals already **merged or
-  approved**. What matters is that a proposal covers the cycle's **targeted
-  stage** - the stage this cycle is graduating to (read the PR titles, the
-  issue's stage/timeline, and impl PR titles - e.g. a "graduate X to GA" impl
-  PR means GA is the target - not just "some proposal merged"). When the
-  targeted stage's design is merged or approved, "no open proposal PR" is not
-  a problem: the VEP is healthy (no attention) unless the implementation is
-  demonstrably blocked or stalled (rotten/hold/needs-rebase labels,
-  unaddressed change requests, weeks of silence). Bot activity is not human
-  activity: a lifecycle bot commenting on an otherwise silent PR is itself a
-  staleness/blocker marker. Implementation not having started yet is normal
-  during the Design phase.
-- A design merged before the cycle start still covers the stage it targeted.
-  This does **not** extend to a VEP targeting a **new** stage this cycle
-  (e.g. Beta to GA): earlier-stage merges do not cover the new stage's
-  requirements. If no open or merged proposal defines the targeted stage's
-  requirements, that is a real gap - flag it.
+- A VEP PR must merge **by VEP Freeze** to carry this cycle: a new VEP, a
+  graduation update, or a retarget update. Only a current-cycle VEP PR
+  (open, or merged since the cycle start) counts - a design merged before
+  the cycle start does **not** cover this cycle's target. Before VEP Freeze
+  an open current-cycle proposal is in progress, not a gap ("proposal PR
+  exists & under review" includes proposals already **merged or approved**).
+  What matters is that a proposal covers the cycle's **targeted stage** -
+  the stage this cycle is graduating to (read the PR titles, the issue's
+  stage/timeline, and impl PR titles - e.g. a "graduate X to GA" impl PR
+  means GA is the target - not just "some proposal merged"). If no open or
+  merged current-cycle proposal defines the targeted stage's requirements,
+  that is a real gap - flag it.
+- Implementation never affects the level before VEP Freeze: implementation
+  not having started yet is normal during the Design phase, and a blocked or
+  stalled implementation PR (rotten/hold/needs-rebase labels, unaddressed
+  change requests, weeks of silence) is not an attention reason there. Bot
+  activity is not human activity: a lifecycle bot commenting on an otherwise
+  silent PR is itself a staleness marker.
 - Leftover hygiene from landed work - missing labels on the tracking issue,
   stale status fields, the VEP still sitting on the board after completion -
   is a cleanup note (at most "watch"), not needs-attention, once the
@@ -103,7 +105,9 @@ the tracker body's stage targets.
 A pending ask to the owner that has not passed the silence threshold is
 context, not an attention reason. A silent owner (an ask unanswered past the
 threshold) is "watch" at most with a confirm-or-drop next step; "needs
-attention" only inside the three weeks before a freeze.
+attention" only inside the three weeks before a freeze. During the design
+phase a merged current-cycle design caps the silence at "watch" (the freeze
+the escalation presses for is met) with an answer-the-ask next step.
 
 | Scope | Verdict | Next step |
 |---|---|---|
@@ -122,10 +126,10 @@ computed level (hysteresis), so levels do not flip-flop on the board.
 Reason codes for a move: CONTESTED (+1, a standing approver or SIG objection
 the revision does not address), STAGE_GAP (+1, the merged or approved design
 does not cover the cycle's targeted stage), IMPL_BLOCKED (+1, implementation
-blocked or stalled beyond the computed facts), UNRESOLVED (+1, an open
-decision or long-parked state the code cannot see), PROGRESSING (-1, visible
-progress the facts under-weight), SETTLED (-1, landed or closed, nothing
-pending).
+blocked or stalled beyond the computed facts - never during the design
+phase), UNRESOLVED (+1, an open decision or long-parked state the code cannot
+see), PROGRESSING (-1, visible progress the facts under-weight), SETTLED
+(-1, landed or closed, nothing pending).
 
 The computed bands, by phase:
 
@@ -134,11 +138,11 @@ The computed bands, by phase:
 | Design: no proposal for the targeted stage, owner inactive 21+ days, past half the phase | RED |
 | Design: proposal waiting on reviewers with no maintainer engagement for four weeks (14 days inside three weeks before a freeze) | RED |
 | Design: no proposal for the targeted stage yet, owner active | YELLOW |
-| Design: UNDECLARED with something open (unanswered ping, open PR, pending decision) - the phase band capped at watch | YELLOW |
-| Design: proposal waiting on reviewers 7-21 days, or only the final approval remains with implementation already open | YELLOW |
+| Design: UNDECLARED with something open (unanswered ping, open proposal PR, pending decision) - the phase band capped at watch | YELLOW |
+| Design: proposal waiting on reviewers 7-21 days | YELLOW |
 | Design: proposal is the author's to advance (draft, hold, unaddressed change request, failing DCO) | YELLOW |
-| Design: design approved but implementation blocked, or approved yet stalled | YELLOW |
-| Design: design approved and progressing, proposal young, implementation visibly progressing, or only the final approval remains with nothing else in flight | GREEN |
+| Design: design approved yet stalled | YELLOW |
+| Design: design approved and progressing, proposal young, or only the final approval remains | GREEN |
 | Design: UNDECLARED with nothing open | GREEN |
 | OUT of scope | GREEN |
 | Implementation: no impl PRs from 60% of the phase | RED |

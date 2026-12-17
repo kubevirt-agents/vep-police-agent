@@ -99,12 +99,11 @@ def _days_since(timestamp: str | None, now: datetime) -> int | None:
 def _impl_pr_summary(vep, boundary: ReleaseBoundary | None) -> list[dict[str, Any]]:
     """Compact current-release impl-PR view for the design-phase LLM context.
 
-    Full implementation_prs are stripped during design phase (impl completeness
-    is not judged there), but the "Already-designed and landed work" rule still
-    needs impl BLOCKERS visible: a targeted stage whose implementation PRs are
-    drafts, on hold, failing DCO or stalled is not healthy, and the model must
-    be able to apply that guard. Each entry carries the guard-relevant fields
-    only, including the code-computed whose-turn state.
+    Full implementation_prs are stripped during design phase (implementation
+    never affects the level before VEP Freeze); the summary keeps impl PR
+    titles and state visible so the model can infer the cycle's targeted
+    stage from them (the STAGE GAP check) - the only design-phase use the
+    prompt allows.
     """
     now = datetime.now(UTC)
     summary = []
@@ -134,8 +133,8 @@ def _previous_release_work(vep, boundary: ReleaseBoundary | None) -> list[str]:
     """One fact per impl PR that already shipped in the previous release.
 
     Design phase strips implementation_prs, so landed work would otherwise
-    vanish from the LLM's view; these facts keep the "Already-designed and
-    landed work" rule judgeable without leaking the full PR list.
+    vanish from the LLM's view; these facts keep the previous-release
+    membership rule judgeable without leaking the full PR list.
     """
     if boundary is None or not boundary.version:
         return []
@@ -234,11 +233,13 @@ def _apply_level_protocol(vep, update, prev_attention: dict[str, Any] | None,
 
     The LLM may keep the computed level or move it exactly one step, and a
     move must carry a reason code; anything wider or uncoded is rejected
-    back to the computed level. Hysteresis: while the computed level is
-    unchanged, a move only takes effect once it repeats across two runs
-    (the previous attempt direction is read from the state cache), so LLM
-    flip-flopping never reaches the board. Fresh facts (a changed computed
-    level) apply immediately. All outcomes are counted.
+    back to the computed level, as is an IMPL_BLOCKED move during the
+    design phase (implementation never sets the level before VEP Freeze).
+    Hysteresis: while the computed level is unchanged, a move only takes
+    effect once it repeats across two runs (the previous attempt direction
+    is read from the state cache), so LLM flip-flopping never reaches the
+    board. Fresh facts (a changed computed level) apply immediately. All
+    outcomes are counted.
     """
     computed = (vep.analysis or {}).get("attention") or {}
     det_level = computed.get("computed_level") or computed.get("attention_level")
@@ -263,6 +264,13 @@ def _apply_level_protocol(vep, update, prev_attention: dict[str, Any] | None,
     if reason_code is None:
         counters["rejected"] += 1
         log(f"{vep.name}: LLM moved the level to {llm_level} without a reason code, "
+            f"keeping the computed level", node="analyze_combined", level="WARNING")
+        return
+
+    if reason_code == "IMPL_BLOCKED" and computed.get("phase") == "design":
+        counters["rejected"] += 1
+        log(f"{vep.name}: LLM move {reason_code} to {llm_level} rejected in the design phase "
+            f"(implementation never sets the level before VEP Freeze), "
             f"keeping the computed level", node="analyze_combined", level="WARNING")
         return
 
@@ -368,9 +376,10 @@ def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None,
 
     Raw board impl_prs are stripped to prevent backport PR leaks (the
     filtered implementation_prs field is the authoritative source). During
-    the design phase, full implementation_prs are also stripped (impl
-    completeness is not judged there) but replaced with a compact
-    impl_pr_summary so the blocked-implementation guard stays applicable.
+    the design phase, full implementation_prs are also stripped
+    (implementation never affects the level before VEP Freeze) but replaced
+    with a compact impl_pr_summary so the targeted-stage inference stays
+    applicable.
     Raw tracker comments are stripped too - the filtered owner_statements
     carry them as quoted facts. The prior `analysis` (including the
     previous urgency) is stripped as well: previous levels are change-
@@ -720,8 +729,8 @@ INPUT: Each VEP has raw context data from fetch nodes:
   waiting_on, waiting_reason, waiting_days, days_since_last_commit,
   days_since_last_human_activity, last_activity_author, recent_activity_bot_only,
   approved_count, changes_requested_unaddressed}}.
-  Use it ONLY for the blocked-implementation guard (see RELEASE-AWARENESS in the user
-  prompt) - never to judge implementation completeness during design.
+  Use it ONLY to infer the cycle's targeted stage (the STAGE GAP check in RELEASE-AWARENESS
+  in the user prompt) - never to judge implementation completeness or health during design.
 - Each PR (enhancement_prs / implementation_prs) carries a "conversation" dict when enriched:
   reviews (each reviewer's latest non-COMMENTED review; a CHANGES_REQUESTED stands until that
   reviewer approves or it is dismissed), approved_count, changes_requested_count,
@@ -775,10 +784,13 @@ INPUT: Each VEP has raw context data from fetch nodes:
     the silence threshold is never an attention reason by itself.
   - "owner_silent" / "owner_silent_band": the ask passed the silence threshold (14 days,
     or 7 within three weeks of a freeze); a standing change request on an open PR of the
-    VEP, not answered by a later push, counts as the ask too. A silent owner is at most
-    "watch", with "owner to confirm the current release or drop it" as the next step -
-    only owner_silent_band "needs_attention" (the next freeze is within three weeks) may
-    be needs_attention. Never do this date math yourself; trust the band.
+    VEP, not answered by a later push, counts as the ask too - during the design phase
+    only on proposal PRs. A silent owner is at most "watch", with "owner to confirm the
+    current release or drop it" as the next step - during the design phase, "owner to
+    answer the pending ask" once this cycle's design PR is merged. Only owner_silent_band
+    "needs_attention" (the next freeze is within three weeks) may be needs_attention,
+    and, during the design phase, never for a merged design: the freeze the band
+    escalates for is already met. Never do this date math yourself; trust the band.
   - "post_freeze": the Code-Freeze merge policy, computed in code (null when not
     computed). "in_code_freeze" says the Code Freeze window is in effect - from the
     schedule's Code Freeze to its Code Thaw, when merging rules return to normal (never
@@ -813,10 +825,11 @@ YOUR ANALYSIS TASKS:
 
 3. COMPLIANCE CHECK:
    - Flag blocked PRs: draft, do-not-merge holds, failing DCO, needs-rebase, lifecycle labels
-     (conversation.is_draft / blocking_labels, on proposal and implementation PRs alike)
+     (conversation.is_draft / blocking_labels, on proposal PRs always, on implementation
+     PRs only outside the design phase)
    - Flag missing approvals: an open PR past the author's turn with neither lgtm nor approved
    - Identify incomplete template sections
-   - Note implementation PR status
+   - Note implementation PR status outside the design phase
 
 4. CODE FREEZE POLICY (only when post_freeze.in_code_freeze is true):
    - Treat merge_eligible_impl_prs as awaiting merge - do NOT flag them as incomplete,
@@ -839,7 +852,7 @@ YOUR ANALYSIS TASKS:
    - STAGE_GAP (+1): the merged or approved design does not cover the cycle's targeted
      stage - a new stage needs its own proposal.
    - IMPL_BLOCKED (+1): the implementation is demonstrably blocked or stalled beyond what
-     the computed facts captured.
+     the computed facts captured - never during the design phase.
    - UNRESOLVED (+1): an open decision or long-parked state the code cannot see (e.g.
      parked at a stage for several releases, a hanging question to the team).
    - PROGRESSING (-1): visible progress or health the computed facts under-weight.
@@ -992,30 +1005,26 @@ shipped in the previous release - each VEP's previous_release_work lists those P
 facts, and during design phase impl_pr_summary covers only the current-release ones.
 Proposal PRs merged before the previous Code Freeze are previous-release work. Ignore
 previous-release PRs when judging completeness - only current-release PRs matter.
-EXCEPTION: a proposal merged or approved before the cycle start still covers the design
-requirement for the stage it targeted (governance model, "Already-designed and landed
-work") - a newly opened proposal PR is not required once the targeted stage's design is
-merged/approved. That shortcut is VOID whenever either guard fails:
-(a) STAGE GAP: the cycle targets a stage NEWER than the merged designs - e.g. designs
-    merged a Beta graduation but the cycle target is GA. Infer the targeted stage from
-    proposal PR titles, the tracking issue's stage/timeline body, and impl PR titles
-    (a "graduate X to GA" impl PR means GA is the target). Earlier-stage merges do NOT
-    cover the new stage: if no open or merged proposal defines the new stage's
-    requirements, flag the gap.
-(b) BLOCKED IMPL: the targeted stage's implementation is demonstrably blocked - an open
-    current-release impl PR that is a draft or carries blocking labels (do-not-merge/*,
-    needs-rebase, failing DCO, lifecycle/*) in impl_pr_summary, or stalled (no commits for
-    a month+, no approvals, bot-only activity). Bot accounts are NOT human activity: a
-    recent comment by a lifecycle bot (e.g. kubevirt-commenter-bot applying
-    lifecycle/rotten) on an otherwise silent PR is itself a blocker signal, not freshness.
-During design phase, do NOT judge implementation completeness and do NOT expect impl PRs
-to exist - but impl PR blockers still count via guard (b). Each VEP's impl_pr_summary
-lists its current-release impl PRs exactly for that guard; full implementation_prs are
-intentionally stripped from VEP data during design phase.
+A VEP PR must merge BY VEP Freeze to carry this cycle: a new VEP, a graduation update,
+or a retarget update. Before VEP Freeze an open current-cycle proposal is in progress,
+not a gap ("proposal PR exists & under review" is healthy); a design merged before the
+cycle start does NOT cover this cycle's target.
+STAGE GAP: the cycle targets a stage NEWER than the current-cycle designs - e.g.
+designs merged a Beta graduation but the cycle target is GA. Infer the targeted
+stage from proposal PR titles, the tracking issue's stage/timeline body, and impl
+PR titles (a "graduate X to GA" impl PR means GA is the target). If no open or
+merged current-cycle proposal defines the targeted stage's requirements, flag the
+gap - also for a VEP whose design already merged this cycle: a merged design that
+does not cover the targeted stage stays a gap.
+Implementation NEVER affects the level before VEP Freeze: during design phase do NOT
+judge implementation completeness, do NOT expect impl PRs to exist, and never raise a
+level over implementation state. Each VEP's impl_pr_summary lists its current-release
+impl PRs only to infer the targeted stage; full implementation_prs are intentionally
+stripped from VEP data during design phase.
 
-For VEPs where ALL current-release implementation PRs are merged (or the VEP itself is
-merged / we are past the relevant freeze): attention_level = "ok" - these VEPs are on
-track or fully landed. This shortcut never overrides guard (b): an open impl PR with
+Outside the design phase, for VEPs where ALL current-release implementation PRs are
+merged (or the VEP itself is merged / we are past the relevant freeze):
+attention_level = "ok" - these VEPs are on track or fully landed. An open impl PR with
 blocking labels, or stalled for months with bot-only activity, means the work is NOT
 landed - such a VEP is at least "watch".
 
@@ -1081,7 +1090,7 @@ Return `analyses` (one entry per VEP with tracking_issue_id + attention object),
     if any(move_counters.values()):
         log(f"LLM level moves: {move_counters['attempted']} attempted "
             f"({move_counters['applied']} applied, {move_counters['held']} held by hysteresis, "
-            f"{move_counters['rejected']} rejected without a reason code, "
+            f"{move_counters['rejected']} rejected, "
             f"{move_counters['clamped']} clamped to one step)", node="analyze_combined")
 
     # Force "ok" once nothing is left open for the current release - regardless

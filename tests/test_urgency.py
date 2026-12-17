@@ -337,7 +337,7 @@ class TestDesignOpenProposals:
             author=pr_data.get("author") or "unknown",
             conversation=derive_pr_conversation_signals(payload, NOW),
         )
-        facts = VEPFacts(_vep(enhancement_prs=[pr]), _facts(), boundary=None, now=NOW)
+        facts = VEPFacts(_vep(enhancement_prs=[pr]), "design", _facts(), boundary=None, now=NOW)
         assert facts.open_proposals[0].engagement_days == 30
 
     def test_never_reviewed_young_proposal_is_ok(self):
