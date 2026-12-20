@@ -71,6 +71,7 @@ def load_state_cache(cache_file: Path | None = None) -> dict[str, Any] | None:
             "current_release": cached.get("current_release"),
             "general_insights": cached.get("general_insights", []),
             "alerts": cached.get("alerts", []),
+            "timestamp": cached.get("timestamp"),
         }
 
     except (FileNotFoundError, ValueError, TypeError, KeyError, OSError) as e:

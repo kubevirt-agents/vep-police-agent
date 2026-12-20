@@ -14,10 +14,18 @@ analyze_combined node is on the heavy tier). This script adds no overrides.
 Without --frozen the index cache is rebuilt from live GitHub once it is older
 than 240 minutes. --frozen replays a fixed state/index pair at any age instead.
 
+The analysis clock is pinned: ages, urgency levels and the prompt's "today"
+measure against the state cache's saved timestamp (or --now), so replaying
+the same cache on different days computes identical urgency levels before
+the LLM step. --frozen is the reproducibility precondition - without it a
+stale index cache rebuilds from live GitHub and impl PRs the index lacks
+get live state lookups.
+
 Usage (inside the container, from /workspace):
     python3 scripts/replay_analyze.py
     python3 scripts/replay_analyze.py --state-cache cache/state_cache.json --veps 491,465 --out output/replay.json
     python3 scripts/replay_analyze.py --state-cache cache/state_cache_subset.json --frozen cache/index_cache.json
+    python3 scripts/replay_analyze.py --state-cache cache/state_cache_subset.json --frozen cache/index_cache.json --now 2026-12-17T06:00:00Z
 """
 
 import argparse
@@ -25,6 +33,7 @@ import json
 import math
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 # Make the repo root importable when invoked as "python3 scripts/replay_analyze.py"
@@ -33,6 +42,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from main import load_state_cache
 from services import indexer
 from services.utils import log
+
+
+def iso_timestamp(value: str) -> datetime:
+    """Parse an ISO 8601 timestamp. Naive input means UTC, not the host zone."""
+    parsed = datetime.fromisoformat(value)
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
 def _filter_veps(veps, tokens: list[str]) -> list:
@@ -106,6 +121,11 @@ def main() -> int:
              "its age, exit if it cannot be loaded, and skip the live state lookup for impl PRs "
              "missing from the index"
     )
+    parser.add_argument(
+        "--now", type=iso_timestamp, default=None, metavar="TIMESTAMP",
+        help="Pin the analysis clock, ISO 8601 (a date-only value means 00:00 UTC). "
+             "Default: the state cache's saved timestamp"
+    )
     args = parser.parse_args()
 
     from nodes.analyze_combined import analyze_combined_node
@@ -139,6 +159,19 @@ def main() -> int:
     for vep in veps:
         vep.analysis = {}
 
+    if args.now is not None:
+        analysis_now = args.now
+        clock_source = "--now"
+    else:
+        cache_timestamp = cached.get("timestamp")
+        if not cache_timestamp:
+            log("State cache has no timestamp and no --now was given, cannot pin the replay clock",
+                node="replay_analyze", level="ERROR")
+            return 1
+        analysis_now = iso_timestamp(cache_timestamp)
+        clock_source = "the state cache's timestamp"
+    log(f"Replay clock pinned to {analysis_now.isoformat()} (from {clock_source})", node="replay_analyze")
+
     log(f"Replaying analyze_combined on {len(veps)} VEP(s) from {args.state_cache}", node="replay_analyze")
 
     state = {
@@ -155,6 +188,7 @@ def main() -> int:
         "mock_analyzed_combined": False,
         "skip_monitoring": False,
         "last_check_times": {},
+        "analysis_now": analysis_now,
     }
 
     batch_timings = _collect_batch_timings()
