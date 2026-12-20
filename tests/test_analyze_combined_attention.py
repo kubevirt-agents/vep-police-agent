@@ -15,6 +15,8 @@ never the prior analysis.
 from datetime import UTC, datetime
 from unittest.mock import patch
 
+import pytest
+
 from nodes.analyze_combined import analyze_combined_node
 from services.response_models import (
     AnalyzeAttentionResponse,
@@ -85,6 +87,25 @@ def _run(veps, llm_response):
     with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
          patch("nodes.analyze_combined.invoke_llm_check", side_effect=_llm(llm_response)):
         return analyze_combined_node({"veps": veps, "last_check_times": {}})
+
+
+def _echo_computed_levels(op_name, context, system_prompt, user_prompt, response_model, use_tools=False):
+    """An LLM answer that repeats each VEP's computed level, so only the
+    code-side all-merged shortcut can change the final level."""
+    if response_model is not AnalyzeAttentionResponse:
+        return response_model()
+    levels = {"ok": AttentionLevel.OK, "watch": AttentionLevel.WATCH,
+              "needs_attention": AttentionLevel.NEEDS_ATTENTION}
+    return AnalyzeAttentionResponse(analyses=[
+        VEPAttentionUpdate(
+            tracking_issue_id=vep["tracking_issue_id"],
+            attention=VEPAttention(
+                attention_level=levels[vep["computed_attention"]["level"]],
+                health_summary="Echoing the computed verdict.",
+                phase="development",
+            ),
+        )
+        for vep in context["veps"]])
 
 
 def test_llm_attention_merged_onto_correct_vep_by_id():
@@ -343,6 +364,45 @@ def test_compute_failure_renders_a_visible_watch(monkeypatch):
     assert any("failed" in r["text"].lower() for r in attention["attention_reasons"])
 
 
+def test_impl_blocked_move_rejected_in_design():
+    # Design phase, no proposals: the computed level is watch. Implementation
+    # never sets the level before VEP Freeze, so an IMPL_BLOCKED escalation
+    # is rejected back to the computed level without hysteresis memory.
+    vep = _make_vep(15, "vep-0015")
+    llm_response = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
+        tracking_issue_id=15,
+        attention=VEPAttention(attention_level=AttentionLevel.NEEDS_ATTENTION,
+                               health_summary="Implementation blocked.",
+                               phase="design",
+                               level_move_reason="IMPL_BLOCKED"),
+    )])
+    context = {**_indexed_context(), "release_phase": "design"}
+
+    with patch("nodes.analyze_combined.create_indexed_context", return_value=context), \
+         patch("nodes.analyze_combined.invoke_llm_check", side_effect=_llm(llm_response)):
+        analyze_combined_node({"veps": [vep], "last_check_times": {}})
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "watch"
+    assert attention.get("level_move") is None
+
+
+def test_impl_blocked_move_applies_in_development():
+    vep = _make_vep(16, "vep-0016")
+    llm_response = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
+        tracking_issue_id=16,
+        attention=VEPAttention(attention_level=AttentionLevel.NEEDS_ATTENTION,
+                               health_summary="Implementation blocked.",
+                               phase="development",
+                               level_move_reason="IMPL_BLOCKED"),
+    )])
+    _run([vep], llm_response)
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "needs_attention"
+    assert attention["level_move"] == {"direction": 1, "reason_code": "IMPL_BLOCKED", "applied": True}
+
+
 def test_all_merged_shortcut_reset_records_a_settled_move():
     # Development phase, impl PRs all merged: the computed level is ok, the
     # LLM escalates one step to watch, then the landed shortcut resets it
@@ -355,6 +415,60 @@ def test_all_merged_shortcut_reset_records_a_settled_move():
 
     llm_response = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
         tracking_issue_id=14,
+        attention=VEPAttention(attention_level=AttentionLevel.WATCH,
+                               health_summary="Contested.", phase="development",
+                               level_move_reason="CONTESTED"),
+    )])
+    _run([vep], llm_response)
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "ok"
+    assert attention["level_move"] == {"direction": -1, "reason_code": "SETTLED", "applied": True}
+
+
+def test_all_merged_shortcut_keeps_a_missed_vep_freeze_red():
+    # VEP Freeze passed with no current-cycle VEP PR merged and no
+    # exception: the computed red must survive the landed shortcut even
+    # with every impl PR merged. The stub LLM echoes the computed level,
+    # so the shortcut is the only path that could erase it.
+    impl = PRInfo(number=7402, title="impl", url="https://example.com/7402",
+                  state="merged", created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
+                  author="author1", merged_at=datetime.now(UTC))
+    vep = _make_vep(17, "vep-0017")
+    vep.implementation_prs = [impl]
+    vep.context.deadline = {"ef_passed": True}
+
+    with patch("nodes.analyze_combined.create_indexed_context", return_value=_indexed_context()), \
+         patch("nodes.analyze_combined.invoke_llm_check", side_effect=_echo_computed_levels):
+        analyze_combined_node({"veps": [vep], "last_check_times": {}})
+
+    attention = vep.analysis["attention"]
+    assert attention["attention_level"] == "needs_attention"
+    assert attention.get("level_move") is None
+
+
+@pytest.mark.parametrize("carve_out", [
+    pytest.param({"exceptions": {"exception_issue_number": 7999}},
+                 id="freeze exception on record"),
+    pytest.param({"scope": "out"}, id="out of scope"),
+])
+def test_all_merged_shortcut_settles_past_freeze_with_a_carve_out(carve_out):
+    # A freeze exception covers the missed design, or the VEP is out of
+    # scope and computes ok via the scope cap - the violation does not
+    # apply to either - so the shortcut stays legitimate past the freeze
+    # and settles an LLM escalation back to ok.
+    impl = PRInfo(number=7403, title="impl", url="https://example.com/7403",
+                  state="merged", created_at=datetime.now(UTC), updated_at=datetime.now(UTC),
+                  author="author1", merged_at=datetime.now(UTC))
+    vep = _make_vep(18, "vep-0018")
+    vep.implementation_prs = [impl]
+    vep.context.deadline = {"ef_passed": True}
+    vep.context.exceptions = carve_out.get("exceptions", {})
+    if "scope" in carve_out:
+        vep.scope = carve_out["scope"]
+
+    llm_response = AnalyzeAttentionResponse(analyses=[VEPAttentionUpdate(
+        tracking_issue_id=18,
         attention=VEPAttention(attention_level=AttentionLevel.WATCH,
                                health_summary="Contested.", phase="development",
                                level_move_reason="CONTESTED"),

@@ -258,13 +258,15 @@ def _detect_pending_ping(
     owner_logins: set[str],
     askers: set[str],
     now: datetime,
+    merged_proposals_at: list[datetime] | None = None,
 ) -> VEPPing | None:
     """The newest unanswered ask to the owner, if any.
 
     An ask is a comment by a release-team member or enhancements approver
     that @-mentions the owner. A later human comment by anyone the ask
-    @-mentions, or by any assignee, answers it; slash commands, bots and
-    label changes do not.
+    @-mentions, or by any assignee, answers it, and so does a VEP PR
+    merged after the ask (the outcome the ask pressed for). Slash
+    commands, bots and label changes do not.
     """
     owners = {login.lower() for login in owner_logins if login}
     for ask in reversed(statements):
@@ -278,7 +280,8 @@ def _detect_pending_ping(
             (comment.author or "").lower() in ask_mentions | owners
             and comment.created_at > ask.created_at
             for comment in statements
-        )
+        ) or any(merged_at > ask.created_at
+                 for merged_at in merged_proposals_at or [])
         if not answered:
             return VEPPing(
                 asked_by=ask.author or "unknown",
@@ -593,12 +596,18 @@ def _owner_silent_via_change_request(
     vep: VEPInfo,
     release_deadlines: dict[str, Any] | None,
     now: datetime,
+    release_phase: str | None = None,
 ) -> bool:
     """A standing change request on an open PR of the VEP is also a pending
     ask to the owner. The PR-state derivation already treats a push after
-    the request as the answer, so only the silence threshold decides here."""
+    the request as the answer, so only the silence threshold decides here.
+    During the design phase only proposal PRs count: implementation state
+    never drives the design-phase level."""
     threshold = _owner_silence_threshold(release_deadlines, now)
-    for prs in (vep.implementation_prs, vep.enhancement_prs):
+    prs_lists = [vep.enhancement_prs]
+    if release_phase != "design":
+        prs_lists.append(vep.implementation_prs)
+    for prs in prs_lists:
         for pr in prs:
             if (pr.state or "").lower() != "open":
                 continue
@@ -701,6 +710,7 @@ def _apply_tracker_scope_signals(
     open_proposal_count: int,
     release_deadlines: dict[str, Any] | None,
     now: datetime | None = None,
+    release_phase: str | None = None,
 ) -> None:
     """Compute and set the tracker-scope signals on a discovered VEP."""
     now = now or datetime.now(UTC)
@@ -720,10 +730,14 @@ def _apply_tracker_scope_signals(
     )
     vep.scope, vep.scope_evidence = _compute_scope(
         vep, owner_logins, askers, current_release, boundary, open_proposal_count)
-    vep.pending_ping = _detect_pending_ping(vep.owner_statements, owner_logins, askers, now)
+    vep.pending_ping = _detect_pending_ping(
+        vep.owner_statements, owner_logins, askers, now,
+        merged_proposals_at=[pr.merged_at for pr in vep.enhancement_prs or []
+                             if pr.merged_at])
     vep.owner_silent = (
         _owner_silent(vep.pending_ping, release_deadlines, now)
-        or _owner_silent_via_change_request(vep, release_deadlines, now)
+        or _owner_silent_via_change_request(vep, release_deadlines, now,
+                                            release_phase=release_phase)
     )
     vep.owner_silent_band = _owner_silent_band(vep.owner_silent, release_deadlines, now)
 
@@ -862,6 +876,30 @@ def _filter_veps(discovered_veps: list, vep_filter: list[str]) -> list:
         node="fetch_veps", level="WARNING")
     if not kept:
         log("VEP filter matched no VEPs", node="fetch_veps", level="WARNING")
+    return kept
+
+
+def _drop_veps_without_cycle_membership(discovered_veps: list, index_complete: bool) -> list:
+    """Drop board items with no Status and no current-cycle VEP PR.
+
+    Such an item was never triaged into this release and shows no design
+    work: the agent stops tracking it. Skipped on an incomplete index,
+    whose missing open proposals would drop real VEPs (the same wrong-facts
+    producer the hygiene checks skip for).
+    """
+    if not index_complete:
+        log("Membership drop skipped: the index is incomplete", node="fetch_veps")
+        return discovered_veps
+    kept, dropped = [], []
+    for vep in discovered_veps:
+        if vep.current_milestone.status == "unset" and not vep.enhancement_prs:
+            dropped.append(vep)
+        else:
+            kept.append(vep)
+    if dropped:
+        names = ", ".join(vep.name for vep in dropped)
+        log(f"Membership drop: {len(dropped)} board item(s) with no Status and no "
+            f"VEP PR this cycle: {names}", node="fetch_veps")
     return kept
 
 
@@ -1343,7 +1381,8 @@ def fetch_veps_node(state: VEPState) -> Any:
             if isinstance(pr, dict) and (pr.get("state") or "").lower() == "open"
         )
         _apply_tracker_scope_signals(
-            vep_info, current_release, boundary, open_proposals, release_deadlines)
+            vep_info, current_release, boundary, open_proposals, release_deadlines,
+            release_phase=indexed_context.get("release_phase"))
         _apply_post_freeze_policy(vep_info, release_deadlines)
         scope_counts[vep_info.scope] = scope_counts.get(vep_info.scope, 0) + 1
         if vep_info.pending_ping is not None:
@@ -1373,8 +1412,16 @@ def fetch_veps_node(state: VEPState) -> Any:
     # ---- Board hygiene (human fields, digest only) ----
     # Computed here, where this cycle's index completeness is known.
     board_hygiene = board_hygiene_digest(discovered_veps, current_release,
-                                         index_complete=not index_alerts)
+                                         index_complete=not index_alerts,
+                                         release_phase=indexed_context.get("release_phase"))
     log(f"Board hygiene: {len(board_hygiene)} digest line(s)", node="fetch_veps")
+    for line in board_hygiene:
+        log(f"  {line}", node="fetch_veps")
+
+    # ---- Membership drop ----
+    # After the digest, so dropped items keep their triage ask in it.
+    discovered_veps = _drop_veps_without_cycle_membership(discovered_veps,
+                                                          index_complete=not index_alerts)
 
     # Thread the previous cycle's level memory onto the rebuilt VEPs.
     _carry_previous_attention(existing_veps, discovered_veps)

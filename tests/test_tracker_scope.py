@@ -11,6 +11,8 @@ cited in test data only).
 
 from datetime import UTC, datetime
 
+import pytest
+
 import nodes.analyze_combined as analyze_module
 import nodes.fetch_veps as fetch_veps_module
 import services.graphql_client as graphql_module
@@ -290,7 +292,8 @@ def _statements(raw):
 
 
 def _vep(tracking_issue_id, status="open", milestone_status="unset", body="",
-         statements=(), owner="someone", impl_prs=(), target_stage_board=None):
+         statements=(), owner="someone", impl_prs=(), target_stage_board=None,
+         enhancement_prs=()):
     """A minimal VEPInfo carrying the inputs the scope rules read."""
     from datetime import timedelta
 
@@ -319,12 +322,13 @@ def _vep(tracking_issue_id, status="open", milestone_status="unset", body="",
         activity=VEPActivity(last_activity=datetime.now(UTC), days_since_update=1),
         tracking_issue=None,
         implementation_prs=list(impl_prs),
+        enhancement_prs=list(enhancement_prs),
         owner_statements=list(statements),
         board_fields={"body": body, "fields": {}},
     )
 
 
-def _pr(number, state="open", merged_at=None, title="Impl PR"):
+def _pr(number, state="open", merged_at=None, title="Impl PR", conversation=None):
     from state import PRInfo
 
     return PRInfo(
@@ -333,6 +337,7 @@ def _pr(number, state="open", merged_at=None, title="Impl PR"):
         state=state, created_at=datetime(2026, 10, 1, tzinfo=UTC),
         updated_at=datetime(2026, 11, 1, tzinfo=UTC), author="dev",
         merged_at=merged_at,
+        conversation=conversation or {},
     )
 
 
@@ -369,6 +374,19 @@ def _fetch(monkeypatch, board_veps, issues=(), prs=(), enhancements_prs=()):
                         lambda cache_max_age_minutes=60: context)
     veps = fetch_veps_module.fetch_veps_node({})["veps"]
     return {vep.tracking_issue_id: vep for vep in veps}
+
+
+def _open_proposal(vep):
+    """A current-cycle proposal PR: a board item with no Status stays a
+    cycle member only with one (fetch drops the rest)."""
+    number = 420000 + vep
+    url = f"https://github.com/kubevirt/enhancements/pull/{number}"
+    return {
+        "number": number, "title": f"VEP {vep}: design", "state": "open",
+        "merged": False, "merged_at": None, "url": url, "html_url": url,
+        "created_at": TS, "updated_at": TS, "vep_issue_number": vep,
+        "conversation": {},
+    }
 
 
 # --- Board query and parsing -------------------------------------------------
@@ -583,6 +601,39 @@ def test_owner_silent_band_edges():
     young_ping = fetch_veps_module._detect_pending_ping(young, {"keinsword"}, _askers(), NOW)
     assert fetch_veps_module._owner_silent(young_ping, deadlines, NOW) is False
     assert fetch_veps_module._owner_silent_band(False, deadlines, NOW) is None
+
+
+@pytest.mark.parametrize("asked_at,still_pending", [
+    ("2026-10-26T09:43:20Z", False),  # predates the 11-20 merge: answered by it
+    ("2026-11-21T09:43:20Z", True),   # postdates the merge: stands
+])
+def test_merged_proposal_answers_only_asks_that_predate_it(asked_at, still_pending):
+    # A VEP PR merged after the ask answers it - the merged proposal is the
+    # outcome the ask pressed for.
+    vep = _vep(359, statements=[
+        _comment("fossedihelm", asked_at,
+                 "@someone Can you adjust the issue description linking the correct PRs?"),
+    ], enhancement_prs=[
+        _pr(542, state="merged", merged_at=datetime(2026, 11, 20, tzinfo=UTC),
+            title="VEP 359: beta update"),
+    ])
+    fetch_veps_module._apply_tracker_scope_signals(
+        vep, V1_11, None, 0, V1_11_DEADLINES, now=NOW)
+    assert (vep.pending_ping is not None) is still_pending
+
+
+@pytest.mark.parametrize("release_phase,cr_on_impl,expected", [
+    ("design", True, False),      # impl PRs never silence during design
+    ("development", True, True),  # outside design they still count
+    ("design", False, True),      # proposal PRs count in design too
+])
+def test_change_request_silence_ignores_impl_prs_in_design(release_phase, cr_on_impl, expected):
+    cr_pr = _pr(19565, conversation={
+        "waiting_reason": "unaddressed change request", "waiting_days": 30})
+    vep = _vep(359, impl_prs=[cr_pr] if cr_on_impl else [],
+               enhancement_prs=[] if cr_on_impl else [cr_pr])
+    assert fetch_veps_module._owner_silent_via_change_request(
+        vep, V1_11_DEADLINES, NOW, release_phase=release_phase) is expected
 
 
 # --- Owner intent -------------------------------------------------------------
@@ -987,7 +1038,8 @@ def test_fetch_veps_computes_scope_and_ping_end_to_end(monkeypatch):
         10: _board_item(10, "VEP 10", COMMENTS_10, assignees=("alaypatel07",)),
     }
     veps = _fetch(monkeypatch, board, issues=[
-        _issue(192, "awels"), _issue(362, "keinsword"), _issue(10, "alaypatel07")])
+        _issue(192, "awels"), _issue(362, "keinsword"), _issue(10, "alaypatel07")],
+        enhancements_prs=[_open_proposal(192), _open_proposal(362), _open_proposal(10)])
 
     v192 = veps[192]
     assert v192.scope == "out"
@@ -1010,7 +1062,8 @@ def test_fetch_veps_computes_scope_and_ping_end_to_end(monkeypatch):
 
 def test_fetch_veps_target_stage_from_owner_statement(monkeypatch):
     board = {321: _board_item(321, "VEP 321", COMMENTS_321, assignees=("noamasu",))}
-    veps = _fetch(monkeypatch, board, issues=[_issue(321, "noamasu")])
+    veps = _fetch(monkeypatch, board, issues=[_issue(321, "noamasu")],
+                  enhancements_prs=[_open_proposal(321)])
     assert veps[321].scope == "committed"
     assert veps[321].resolved_target_stage == "Beta"
 
@@ -1020,7 +1073,8 @@ def test_fetch_veps_handles_board_items_without_comments(monkeypatch):
     item = _board_item(207, "VEP 207", [])
     item.pop("comments")
     board = {207: item}
-    veps = _fetch(monkeypatch, board, issues=[_issue(207, "ksimon1")])
+    veps = _fetch(monkeypatch, board, issues=[_issue(207, "ksimon1")],
+                  enhancements_prs=[_open_proposal(207)])
     assert veps[207].owner_statements == []
     assert veps[207].scope == "undeclared"
 
@@ -1030,7 +1084,7 @@ def test_fetch_veps_board_only_vep_uses_board_labels_and_author(monkeypatch):
     item = _board_item(266, "VEP 266", [], assignees=())
     item["labels"] = ["sig/network"]
     item["author"] = "fossedihelm"
-    veps = _fetch(monkeypatch, {266: item})
+    veps = _fetch(monkeypatch, {266: item}, enhancements_prs=[_open_proposal(266)])
     vep = veps[266]
     assert vep.owning_sig == "network"
     assert vep.owner == "fossedihelm"

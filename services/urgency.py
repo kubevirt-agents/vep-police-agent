@@ -9,24 +9,28 @@ in nodes.analyze_combined); this module only computes the anchor.
 Bands (plan item 6, Addendum 2026-11-30 accepted):
 - scope caps come first: OUT is ok, UNDECLARED caps at watch.
 - a silent owner is watch at most, needs_attention only inside the three
-  weeks before a freeze - unless the owner is visibly working, i.e. an
-  open PR of the VEP had human activity within the discussion window.
+  weeks before a freeze (never during design once the cycle's design PR
+  merged: the freeze the band escalates for is met) - unless the owner is
+  visibly working, i.e. an open PR of the VEP had human activity within
+  the discussion window.
 - waiting on maintainers with no human engagement: needs_attention once
   the silence passes four weeks (NO_RESPONSE_DAYS), or two weeks near a
   freeze (NO_RESPONSE_DAYS_NEAR_FREEZE); active discussion caps at watch.
 - design phase with no proposal for the target stage (nothing open, and
   nothing merged this cycle): needs_attention once half the phase is gone
   and the owner has been inactive 21+ days, watch while the owner is
-  active, ok while implementation is visibly progressing.
+  active.
+- past the design phase: VEP Freeze passed with no current-cycle VEP PR
+  merged and no exception, whatever the implementation state (missed VEP
+  Freeze) - inside the Code Freeze window too.
 - implementation phase: no impl PRs from 60% of the phase; blocked on the
-  author 14+ days within 30 days of Code Freeze; impl work on a design
-  that never merged (missed VEP Freeze).
+  author 14+ days within 30 days of Code Freeze.
 - inside the Code Freeze window: open impl PRs without a merge route and
   without an exception are needs_attention, merge-routed ones watch.
 """
 
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from services.indexer import is_blocking_label, is_bot_login
 from services.release_membership import classify_prs_by_release
@@ -202,10 +206,50 @@ class PRWaitFacts:
         return (now - max(events)).days if events else None
 
 
+class VEPFreezeFacts(NamedTuple):
+    """The VEP-Freeze compliance facts of one VEP."""
+
+    ef_passed: bool
+    has_exception: bool
+    current_proposal_merged: bool
+
+    @property
+    def missed_vep_freeze(self) -> bool:
+        """VEP Freeze passed with no current-cycle VEP PR merged and no
+        freeze exception - a policy violation, whatever the implementation
+        state."""
+        return (self.ef_passed and not self.current_proposal_merged
+                and not self.has_exception)
+
+
+def vep_freeze_facts(vep, cycle_start_date: date | None = None) -> VEPFreezeFacts:
+    """One derivation of the VEP-Freeze compliance facts, shared by the
+    urgency bands (VEPFacts) and the analysis-side all-merged shortcut.
+
+    `cycle_start_date` is None when the caller has no phase facts (the
+    shortcut): fetch already limits enhancement_prs to current-cycle merges
+    there, so every merged entry counts.
+    """
+    context = getattr(vep, "context", None)
+    deadline = (context.deadline if context else None) or {}
+    exceptions = (context.exceptions if context else None) or {}
+    proposals = [p for p in (getattr(vep, "enhancement_prs", None) or [])
+                 if p.state == "merged" and p.merged_at]
+    current_merged = bool(proposals) and (
+        cycle_start_date is None
+        or any((_parse_dt(p.merged_at) or datetime.min.replace(tzinfo=UTC)).date()
+               >= cycle_start_date for p in proposals))
+    return VEPFreezeFacts(
+        ef_passed=bool(deadline.get("ef_passed")),
+        has_exception=(bool(exceptions.get("exception_issue_number"))
+                       or bool(getattr(vep, "exceptions", None))),
+        current_proposal_merged=current_merged)
+
+
 class VEPFacts:
     """The per-VEP inputs of the level computation."""
 
-    def __init__(self, vep, phase_facts: dict[str, Any], boundary, now: datetime):
+    def __init__(self, vep, phase: str, phase_facts: dict[str, Any], boundary, now: datetime):
         self.scope = getattr(vep, "scope", "unset") or "unset"
         self.fraction = phase_facts.get("fraction_through_phase")
         days_to_freeze = phase_facts.get("days_to_next_freeze")
@@ -214,13 +258,10 @@ class VEPFacts:
 
         proposals = list(getattr(vep, "enhancement_prs", None) or [])
         self.open_proposals = [PRWaitFacts(p, now) for p in proposals if p.state == "open"]
-        self.merged_proposals = [p for p in proposals if p.state == "merged" and p.merged_at]
-        cycle_start = phase_facts.get("cycle_start_date")
-        self.current_proposal_merged = bool(self.merged_proposals) and (
-            cycle_start is None
-            or any((_parse_dt(p.merged_at) or datetime.min.replace(tzinfo=UTC)).date()
-                   >= cycle_start for p in self.merged_proposals)
-        )
+        freeze = vep_freeze_facts(vep, phase_facts.get("cycle_start_date"))
+        self.current_proposal_merged = freeze.current_proposal_merged
+        self.has_exception = freeze.has_exception
+        self.missed_vep_freeze = freeze.missed_vep_freeze
 
         impl_prs = list(getattr(vep, "implementation_prs", None) or [])
         effective = impl_prs
@@ -230,17 +271,6 @@ class VEPFacts:
         self.open_impl = [PRWaitFacts(p, now) for p in effective if p.state == "open"]
         self.has_impl = bool(effective)
         self.all_impl_done = self.has_impl and all(p.state != "open" for p in effective)
-        self.impl_blocked = any(f.author_turn for f in self.open_impl) or any(
-            p.state == "open" and (
-                bool((p.conversation or {}).get("is_draft"))
-                or any(is_blocking_label(label) for label in (p.labels or [])))
-            for p in effective)
-
-        impl_event_days = [_days_since(p.merged_at, now) for p in effective
-                           if p.state == "merged" and p.merged_at]
-        impl_event_days += [f.human_activity_days for f in self.open_impl
-                            if f.human_activity_days is not None]
-        self.impl_fresh = bool(impl_event_days) and min(impl_event_days) <= DISCUSSION_DAYS
 
         statements = list(getattr(vep, "owner_statements", None) or [])
         activity_signals = [_days_since(s.created_at, now) for s in statements[-1:]]
@@ -259,14 +289,10 @@ class VEPFacts:
                       if f.human_activity_days is not None]
         self.silent_effective = self.owner_silent and not (
             fresh_work and min(fresh_work) <= SILENCE_OVERRIDE_DAYS)
-        self.silent_band_needs = self.silent_effective and self.near_freeze
-
-        context = getattr(vep, "context", None)
-        deadline = (context.deadline if context else None) or {}
-        exceptions = (context.exceptions if context else None) or {}
-        self.ef_passed = bool(deadline.get("ef_passed"))
-        self.has_exception = bool(exceptions.get("exception_issue_number")) \
-            or bool(getattr(vep, "exceptions", None))
+        # A merged current-cycle design already met VEP Freeze during design:
+        # the freeze the band escalates for is satisfied, so it stays watch.
+        self.silent_band_needs = (self.silent_effective and self.near_freeze
+                                  and not (phase == "design" and self.current_proposal_merged))
 
         post_freeze = getattr(vep, "post_freeze", None)
         self.in_code_freeze = bool(post_freeze and getattr(post_freeze, "in_code_freeze", False))
@@ -310,12 +336,13 @@ def compute_urgency(vep, phase: str, phase_facts: dict[str, Any], boundary=None,
     when the LLM drops a VEP.
     """
     now = now or datetime.now(UTC)
-    facts = VEPFacts(vep, phase_facts, boundary, now)
+    facts = VEPFacts(vep, phase, phase_facts, boundary, now)
 
-    # Refresh the stored band to the analysis-time value when the level
-    # actually uses it, so the LLM payload (which says "trust the band")
-    # can never contradict computed_attention with a stale cached band.
-    if facts.silent_effective and hasattr(vep, "owner_silent_band"):
+    # Refresh the stored band to the analysis-time value whenever the owner
+    # is silent, so the LLM payload (which says "trust the band") can never
+    # contradict computed_attention with the fetch-side band - which is
+    # phase/merge blind - even when fresh PR work overrides the silence.
+    if facts.owner_silent and hasattr(vep, "owner_silent_band"):
         vep.owner_silent_band = "needs_attention" if facts.silent_band_needs else "watch"
 
     if facts.scope == "out":
@@ -328,12 +355,21 @@ def compute_urgency(vep, phase: str, phase_facts: dict[str, Any], boundary=None,
     if facts.scope == "undeclared":
         # The scope table: an unconfirmed target is watch at most, and a
         # VEP with nothing open is ok - the board confirm-or-drop row.
+        # Implementation PRs do not keep the target open during design:
+        # before VEP Freeze they are not a commitment signal.
+        open_impl = facts.open_impl if phase != "design" else []
         something_open = (facts.pending_ping is not None
-                          or facts.open_proposals or facts.open_impl)
+                          or facts.open_proposals or open_impl)
         if not something_open:
+            if phase == "design":
+                reason = "Target release unconfirmed, no open proposal or pending ask."
+                summary = "Unconfirmed target with no open proposal or pending ask."
+            else:
+                reason = "Target release unconfirmed, nothing open."
+                summary = "Unconfirmed target with nothing open."
             return _attention(OK,
-                              [_reason("board", "Target release unconfirmed, nothing open.")],
-                              "Unconfirmed target with nothing open.",
+                              [_reason("board", reason)],
+                              summary,
                               "owner to confirm the current release or drop it",
                               facts.days_since_human_activity, phase)
         if attention["attention_level"] == NEEDS_ATTENTION:
@@ -346,41 +382,38 @@ def compute_urgency(vep, phase: str, phase_facts: dict[str, Any], boundary=None,
 def _phase_attention(facts: VEPFacts, phase: str, staleness_days) -> dict[str, Any]:
     if phase == "design":
         return _design_attention(facts, phase, staleness_days)
+    # The missed-freeze violation is implementation-blind, so it must
+    # precede the freeze and development bands, which read impl state.
+    if facts.missed_vep_freeze:
+        return _attention(NEEDS_ATTENTION,
+                          [_reason("compliance", "No VEP PR merged this cycle and VEP Freeze passed without an exception.")],
+                          "No VEP PR merged by VEP Freeze and no exception on record.",
+                          "release team to check the freeze exception path", staleness_days, phase)
     if facts.in_code_freeze:
         return _freeze_attention(facts, phase, staleness_days)
     return _development_attention(facts, phase, staleness_days)
 
 
 def _design_attention(facts: VEPFacts, phase: str, staleness_days) -> dict[str, Any]:
+    # Implementation state never enters this band: before VEP Freeze only
+    # proposals, owner activity and pending asks set the level.
     if facts.silent_effective:
         if facts.silent_band_needs:
             return _attention(NEEDS_ATTENTION,
                               [_reason("activity", "Pending ask to the owner unanswered inside the three weeks before the freeze.")],
                               "Owner silent on a pending ask with the freeze close.",
                               "owner to answer the pending ask", staleness_days, phase)
+        action = ("owner to answer the pending ask" if facts.current_proposal_merged
+                  else "owner to confirm the current release or drop it")
         return _attention(WATCH,
                           [_reason("activity", "Pending ask to the owner unanswered past the silence threshold.")],
                           "Owner silent on a pending ask.",
-                          "owner to confirm the current release or drop it", staleness_days, phase)
+                          action, staleness_days, phase)
 
     if facts.open_proposals:
-        attention = _open_proposal_band(facts, phase, staleness_days)
-        # Guard (b) of the graduated-work rule: a demonstrably blocked
-        # implementation keeps the VEP at watch whatever the proposal band
-        # says - the same floor the prompt states for the LLM.
-        if attention["attention_level"] == OK and facts.impl_blocked:
-            return _attention(WATCH,
-                              [_reason("review", "Implementation PRs are blocked while the proposal is open.")],
-                              "Proposal under review, implementation blocked.",
-                              "author to clear the blockers on the implementation PRs", staleness_days, phase)
-        return attention
+        return _open_proposal_band(facts, phase, staleness_days)
 
     if facts.current_proposal_merged:
-        if facts.impl_blocked:
-            return _attention(WATCH,
-                              [_reason("review", "Design merged but the implementation is blocked.")],
-                              "Design merged, implementation blocked.",
-                              "author to clear the blockers on the implementation PRs", staleness_days, phase)
         return _attention(OK,
                           [_reason("coverage", "Design merged for the targeted stage.")],
                           "Design merged for the targeted stage.", None, staleness_days, phase)
@@ -394,12 +427,6 @@ def _design_attention(facts: VEPFacts, phase: str, staleness_days) -> dict[str, 
                           "No proposal for the targeted stage and the owner is inactive.",
                           "release team to confirm the target with the owner or drop it",
                           staleness_days, phase)
-
-    if facts.impl_fresh:
-        return _attention(OK,
-                          [_reason("coverage", "No current-cycle proposal, implementation progressing.")],
-                          "No current-cycle proposal, implementation progressing.",
-                          None, staleness_days, phase)
 
     return _attention(WATCH,
                       [_reason("coverage", "No proposal for the targeted stage yet.")],
@@ -441,13 +468,6 @@ def _open_proposal_band(facts: VEPFacts, phase: str, staleness_days) -> dict[str
                           "Proposal approved and progressing.", None, staleness_days, phase)
 
     if any(p.approval == "partial" for p in open_prs):
-        if facts.open_impl:
-            # Implementation already running under an unapproved design:
-            # more moving parts to watch than a routine final sign-off.
-            return _attention(WATCH,
-                              [_reason("review", "Only the final approval remains, implementation already open.")],
-                              "Only the final approval remains, implementation already open.",
-                              "approver to review the proposal", staleness_days, phase)
         return _attention(OK,
                           [_reason("review", "Only the final approval remains on the proposal.")],
                           "Only the final approval remains on the proposal.",
@@ -523,12 +543,6 @@ def _development_attention(facts: VEPFacts, phase: str, staleness_days) -> dict[
                           [_reason("coverage", "No implementation PRs yet.")],
                           "No implementation PRs yet.",
                           "owner to open implementation PRs", staleness_days, phase)
-
-    if facts.ef_passed and not facts.merged_proposals:
-        return _attention(NEEDS_ATTENTION,
-                          [_reason("compliance", "Implementation active on a design that missed VEP Freeze.")],
-                          "Implementation work on an unmerged design.",
-                          "release team to check the freeze exception path", staleness_days, phase)
 
     # A PR stuck on the reviewers with no maintainer engagement escalates
     # even when another PR of the same VEP is the author's to advance.

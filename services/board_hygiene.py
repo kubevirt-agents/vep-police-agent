@@ -26,7 +26,8 @@ class HygieneFinding(NamedTuple):
 
 # Digest order: membership, Status, reviewer, titles, then empty fields.
 CHECK_ORDER = ("remove", "confirm", "proposed", "unchanged", "tracked_ready",
-               "tracked_reviewer", "tracker_title", "proposal_title", "fill")
+               "tracked_reviewer", "tracked_no_design", "tracker_title",
+               "proposal_title", "fill")
 
 
 def _fields(vep: VEPInfo) -> dict:
@@ -94,6 +95,22 @@ def _tracked_without_reviewer(vep: VEPInfo) -> Iterator[HygieneFinding]:
                              "release team to assign a VEP reviewer (Tracked requires one)")
 
 
+def _tracked_no_design(vep: VEPInfo) -> Iterator[HygieneFinding]:
+    """Tracked promises this cycle's design. Design-phase only: after VEP
+    Freeze a Tracked item without a merged design is the freeze policy's
+    violation (a granted exception is invisible to the index), not a
+    board-field mismatch."""
+    if vep.current_milestone.status != "Tracked":
+        return
+    if any(pr.state == "merged" for pr in vep.enhancement_prs):
+        return
+    open_proposals = [pr.number for pr in vep.enhancement_prs if pr.state == "open"]
+    evidence = f", enhancements#{open_proposals[0]} open" if open_proposals else ""
+    yield HygieneFinding(vep.tracking_issue_id, "tracked_no_design",
+                         f"release team to check Status Tracked (no VEP PR merged "
+                         f"this cycle{evidence})")
+
+
 def _tracker_title(vep: VEPInfo) -> Iterator[HygieneFinding]:
     """The VEP number is the tracker's issue number, so its title should
     carry that number."""
@@ -140,7 +157,8 @@ _ITEM_CHECKS = (_unchanged_status, _ready_for_tracked, _tracked_without_reviewer
                 _tracker_title, _proposal_titles, _empty_fields)
 
 
-def board_hygiene_findings(veps: list[VEPInfo], current_release: str | None) -> list[HygieneFinding]:
+def board_hygiene_findings(veps: list[VEPInfo], current_release: str | None,
+                           release_phase: str | None = None) -> list[HygieneFinding]:
     """Every finding over the board items, ordered by check, then VEP number.
 
     VEPs without board data (mock VEPs) have no human fields to check.
@@ -156,11 +174,14 @@ def board_hygiene_findings(veps: list[VEPInfo], current_release: str | None) -> 
             continue
         for check in _ITEM_CHECKS:
             findings.extend(check(vep))
+        if release_phase == "design":
+            findings.extend(_tracked_no_design(vep))
     return sorted(findings, key=lambda f: (CHECK_ORDER.index(f.check), f.vep_id))
 
 
 def board_hygiene_digest(veps: list[VEPInfo], current_release: str | None,
-                         index_complete: bool) -> list[str]:
+                         index_complete: bool,
+                         release_phase: str | None = None) -> list[str]:
     """The digest's board section, one line per finding.
 
     An incomplete index can fake findings (a missing open proposal makes a
@@ -169,4 +190,5 @@ def board_hygiene_digest(veps: list[VEPInfo], current_release: str | None,
     """
     if not index_complete:
         return [INDEX_INCOMPLETE_NOTE]
-    return [f"VEP {f.vep_id}: {f.ask}" for f in board_hygiene_findings(veps, current_release)]
+    return [f"VEP {f.vep_id}: {f.ask}"
+            for f in board_hygiene_findings(veps, current_release, release_phase)]

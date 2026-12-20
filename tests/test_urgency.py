@@ -112,6 +112,17 @@ class TestScopeCaps:
         vep = _vep(scope="undeclared", pending_ping=ping)
         assert _level(vep)["attention_level"] == "watch"
 
+    def test_undeclared_with_only_open_impl_is_ok_in_design(self):
+        # Implementation PRs are not a commitment signal before VEP Freeze,
+        # so they do not keep an unconfirmed target open during design.
+        impl = _pr(7213, state="open")
+        vep = _vep(scope="undeclared", implementation_prs=[impl])
+        attention = _level(vep)
+        assert attention["attention_level"] == "ok"
+        assert "no open proposal or pending ask" in attention["attention_reasons"][0]["text"]
+        # Outside design the impl PR still counts as something open.
+        assert _level(vep, phase="development")["attention_level"] == "watch"
+
 
 class TestOwnerSilence:
     def test_silent_owner_is_watch_outside_the_red_window(self):
@@ -130,8 +141,12 @@ class TestOwnerSilence:
         pr = _pr(7002, conversation={"days_since_last_human_activity": 3})
         vep = _vep(owner_silent=True, pending_ping=SimpleNamespace(days_unanswered=200),
                    enhancement_prs=[pr])
+        vep.owner_silent_band = "needs_attention"  # the fetch side is phase/merge blind
         # Falls through to the proposal band: reviewer wait with discussion.
         assert _level(vep)["attention_level"] == "watch"
+        # The band still refreshes even though the fresh work overrides the
+        # silence for the level.
+        assert vep.owner_silent_band == "watch"
 
     def test_stale_pr_activity_does_not_override_the_silence_flag(self):
         pr = _pr(7003, conversation={"days_since_last_human_activity": 40})
@@ -140,6 +155,34 @@ class TestOwnerSilence:
         attention = _level(vep)
         assert attention["attention_level"] == "watch"
         assert any("unanswered" in r["text"].lower() for r in attention["attention_reasons"])
+
+    @pytest.mark.parametrize("merged_design,expected", [
+        (True, "watch"),
+        (False, "needs_attention"),
+    ])
+    def test_silent_owner_near_freeze_caps_at_watch_for_a_merged_design(
+            self, merged_design, expected):
+        # A merged current-cycle design already met VEP Freeze - the freeze
+        # the silence band escalates for - so the ask stays at watch.
+        proposals = [_pr(7033, state="merged", merged_at=_ago(10))] if merged_design else []
+        vep = _vep(owner_silent=True, pending_ping=SimpleNamespace(days_unanswered=30),
+                   enhancement_prs=proposals)
+        vep.owner_silent_band = "needs_attention"  # the fetch side is phase/merge blind
+        attention = _level(vep, days_to_next_freeze=10)
+        assert attention["attention_level"] == expected
+        assert attention["suggested_action"] == "owner to answer the pending ask"
+        assert vep.owner_silent_band == expected
+
+    def test_silent_owner_band_cap_is_design_only(self):
+        # Outside design a merged design does not cap the band: near a
+        # freeze it escalates to needs_attention, while the level comes
+        # from the implementation bands.
+        proposals = [_pr(7034, state="merged", merged_at=_ago(10))]
+        vep = _vep(owner_silent=True, pending_ping=SimpleNamespace(days_unanswered=30),
+                   enhancement_prs=proposals)
+        vep.owner_silent_band = "watch"
+        _level(vep, phase="development", days_to_next_freeze=10)
+        assert vep.owner_silent_band == "needs_attention"
 
 
 class TestDesignOpenProposals:
@@ -185,17 +228,16 @@ class TestDesignOpenProposals:
         attention = _level(_vep(enhancement_prs=[pr]))
         assert attention["attention_level"] == "watch"
 
-    def test_approved_with_impl_blocked_is_watch(self):
+    def test_approved_but_never_engaged_is_watch(self):
         pr = _pr(7008, conversation={"approved_count": 2})
-        impl = _pr(7201, conversation={"is_draft": True}, labels=["do-not-merge/hold"])
-        vep = _vep(enhancement_prs=[pr], implementation_prs=[impl])
-        assert _level(vep)["attention_level"] == "watch"
+        attention = _level(_vep(enhancement_prs=[pr]))
+        assert attention["attention_level"] == "watch"
 
-    def test_one_approval_with_open_impl_is_watch(self):
+    def test_one_approval_with_open_impl_is_ok(self):
         pr = _pr(7009, conversation={"approved_count": 1})
         impl = _pr(7211, state="open")
         attention = _level(_vep(enhancement_prs=[pr], implementation_prs=[impl]))
-        assert attention["attention_level"] == "watch"
+        assert attention["attention_level"] == "ok"
         assert attention["suggested_action"] == "approver to review the proposal"
 
     def test_one_approval_alone_is_routine_progress(self):
@@ -203,7 +245,7 @@ class TestDesignOpenProposals:
         attention = _level(_vep(enhancement_prs=[pr]))
         assert attention["attention_level"] == "ok"
 
-    def test_blocked_impl_floors_a_green_proposal_band_at_watch(self):
+    def test_green_proposal_band_with_blocked_impl_is_ok(self):
         pr = _pr(7025, conversation={
             "approved_count": 0,
             "last_comment_author": "rev1", "last_comment_date": _ago(1).isoformat(),
@@ -211,7 +253,7 @@ class TestDesignOpenProposals:
         })
         impl = _pr(7212, labels=["do-not-merge/hold"])
         attention = _level(_vep(enhancement_prs=[pr], implementation_prs=[impl]))
-        assert attention["attention_level"] == "watch"
+        assert attention["attention_level"] == "ok"
 
     def test_reviewer_wait_without_engagement_escalates_after_four_weeks(self):
         pr = _pr(7010, conversation={
@@ -295,7 +337,7 @@ class TestDesignOpenProposals:
             author=pr_data.get("author") or "unknown",
             conversation=derive_pr_conversation_signals(payload, NOW),
         )
-        facts = VEPFacts(_vep(enhancement_prs=[pr]), _facts(), boundary=None, now=NOW)
+        facts = VEPFacts(_vep(enhancement_prs=[pr]), "design", _facts(), boundary=None, now=NOW)
         assert facts.open_proposals[0].engagement_days == 30
 
     def test_never_reviewed_young_proposal_is_ok(self):
@@ -396,11 +438,11 @@ class TestDesignNoProposal:
         pr = _pr(7017, state="merged", merged_at=_ago(10))
         assert _level(_vep(enhancement_prs=[pr]))["attention_level"] == "ok"
 
-    def test_proposal_merged_this_cycle_with_impl_blocked_is_watch(self):
+    def test_proposal_merged_this_cycle_with_impl_blocked_is_ok(self):
         pr = _pr(7018, state="merged", merged_at=_ago(10))
         impl = _pr(7202, labels=["lifecycle/rotten"])
         vep = _vep(enhancement_prs=[pr], implementation_prs=[impl])
-        assert _level(vep)["attention_level"] == "watch"
+        assert _level(vep)["attention_level"] == "ok"
 
     def test_no_current_proposal_inactive_owner_past_half_phase_is_red(self):
         pr = _pr(7019, state="merged", merged_at=_ago(120))  # previous cycle
@@ -413,10 +455,10 @@ class TestDesignNoProposal:
         vep = _vep(enhancement_prs=[pr], owner_statements=[_stmt(6)])
         assert _level(vep)["attention_level"] == "watch"
 
-    def test_no_current_proposal_with_fresh_impl_progress_is_ok(self):
+    def test_no_current_proposal_with_fresh_impl_progress_is_watch(self):
         impl = _pr(7203, state="merged", merged_at=_ago(4))
         vep = _vep(implementation_prs=[impl], owner_statements=[_stmt(6)])
-        assert _level(vep)["attention_level"] == "ok"
+        assert _level(vep)["attention_level"] == "watch"
 
     def test_no_prs_at_all_inactive_owner_is_red(self):
         vep = _vep(owner_statements=[_stmt(90)])
@@ -466,6 +508,22 @@ class TestDevelopmentPhase:
         vep = _vep(implementation_prs=[impl], deadline={"ef_passed": True})
         assert _level(vep, phase="development")["attention_level"] == "needs_attention"
 
+    @pytest.mark.parametrize("exception,merged_design,expected", [
+        (False, False, "needs_attention"),
+        (True, False, "ok"),
+        (False, True, "ok"),
+    ])
+    def test_missed_vep_freeze_after_ef_early_in_phase(self, exception, merged_design, expected):
+        # Past VEP Freeze a VEP with no current-cycle merge and no exception
+        # is a violation however the implementation stands, so the red fires
+        # even early in the phase; an exception or a merged design keeps the
+        # normal early-phase band.
+        proposals = [_pr(7214, state="merged", merged_at=_ago(10))] if merged_design else []
+        vep = _vep(enhancement_prs=proposals, deadline={"ef_passed": True},
+                   exceptions={"exception_issue_number": 7999} if exception else {})
+        attention = _level(vep, phase="development", fraction=0.1)
+        assert attention["attention_level"] == expected
+
 
 class TestFreezeWindow:
     def _post_freeze(self, blocked, eligible):
@@ -486,6 +544,20 @@ class TestFreezeWindow:
         vep = _vep(post_freeze=self._post_freeze([7303], []),
                    exceptions={"exception_issue_number": 7999})
         assert _level(vep, phase="stabilization")["attention_level"] == "watch"
+
+    @pytest.mark.parametrize("exception,expected", [
+        (False, "needs_attention"),
+        (True, "watch"),
+    ])
+    def test_missed_vep_freeze_outranks_the_freeze_window_bands(self, exception, expected):
+        # VEP Freeze passed with no current-cycle VEP PR merged: the
+        # violation is implementation-blind, so even a merge-routed impl PR
+        # cannot cap it at watch - only a freeze exception can.
+        vep = _vep(deadline={"ef_passed": True},
+                   exceptions={"exception_issue_number": 7999} if exception else {},
+                   post_freeze=self._post_freeze([], [7304]))
+        attention = _level(vep, phase="stabilization")
+        assert attention["attention_level"] == expected
 
 
 class TestDeterministicNextStepForm:

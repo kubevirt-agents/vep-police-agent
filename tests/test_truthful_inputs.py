@@ -70,6 +70,18 @@ def _kv_pr(number, vep_issue_number=None, labels=()):
     }
 
 
+def _open_proposal(vep):
+    """A current-cycle proposal PR: a board item with no Status stays a
+    cycle member only with one (fetch drops the rest)."""
+    url = f"https://github.com/kubevirt/enhancements/pull/{420000 + vep}"
+    return {
+        "number": 420000 + vep, "title": f"VEP {vep}: design", "state": "open",
+        "merged": False, "merged_at": None, "url": url, "html_url": url,
+        "created_at": TS, "updated_at": TS, "vep_issue_number": vep,
+        "conversation": {},
+    }
+
+
 def _fetch(monkeypatch, board_veps, issues=(), prs=(), enhancements_prs=()):
     """Run fetch_veps_node over a fake indexed context, return VEPs by tracker id."""
     context = {
@@ -129,7 +141,8 @@ def test_release_board_pin_used_when_discovery_misses(monkeypatch):
 def test_empty_board_fields_stay_unset(monkeypatch):
     board = {161: _board_item("VEP 161: Foo", {})}
 
-    vep = _fetch(monkeypatch, board, issues=[_issue(161, "VEP 161: Foo")])[161]
+    vep = _fetch(monkeypatch, board, issues=[_issue(161, "VEP 161: Foo")],
+                 enhancements_prs=[_open_proposal(161)])[161]
 
     milestone = vep.current_milestone
     assert (milestone.status, milestone.target_stage, milestone.promotion_phase) == (
@@ -141,7 +154,7 @@ def test_board_only_vep_takes_state_and_labels_from_board(monkeypatch):
     board = {129: _board_item("VEP 129: Foo", {"Labels": ["kind/tracker", "sig/compute"]},
                               state="CLOSED")}
 
-    vep = _fetch(monkeypatch, board)[129]
+    vep = _fetch(monkeypatch, board, enhancements_prs=[_open_proposal(129)])[129]
 
     assert (vep.status, vep.owning_sig, vep.compliance.labels_valid) == ("closed", "compute", True)
 
