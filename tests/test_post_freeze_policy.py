@@ -339,7 +339,7 @@ def test_llm_payload_carries_post_freeze_fact():
         conversation={"approved_vep_labeled_at": "2026-09-15T15:25:07+00:00"})])
     vep.post_freeze = _policy(True, [17135], [])
 
-    payload = analyze_module._vep_llm_payload(vep, "stabilization", None)
+    payload = analyze_module._vep_llm_payload(vep, "stabilization", None, now=datetime.now(UTC))
 
     assert payload["post_freeze"]["in_code_freeze"] is True
     assert payload["post_freeze"]["merge_eligible_impl_prs"] == [17135]

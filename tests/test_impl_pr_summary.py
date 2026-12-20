@@ -78,7 +78,7 @@ def test_blocking_labels_cover_dco_and_lifecycle():
     healthy = _make_pr(103, labels=["lgtm", "approved", "size/L"])
     draft = _make_pr(104, is_draft=True)
 
-    summary = _impl_pr_summary(_make_vep([dco, stale, healthy, draft]), BOUNDARY)
+    summary = _impl_pr_summary(_make_vep([dco, stale, healthy, draft]), BOUNDARY, NOW)
 
     by_number = {e["number"]: e["blocking_labels"] for e in summary}
     assert by_number[101] == ["dco-signoff: no"]
@@ -105,9 +105,9 @@ def test_days_since():
 
 
 def test_impl_pr_summary_carries_blockers_and_staleness():
-    # _impl_pr_summary measures commit age against the real clock.
+    # _impl_pr_summary measures commit age against the clock it is given.
     conversation = {
-        "last_commit_pushed_at": (datetime.now(UTC) - timedelta(days=88)).isoformat(),
+        "last_commit_pushed_at": (NOW - timedelta(days=88)).isoformat(),
         "days_since_last_human_activity": 4,
         "last_comment_author": "kubevirt-commenter-bot",
         "approved_count": 0,
@@ -120,7 +120,7 @@ def test_impl_pr_summary_carries_blockers_and_staleness():
                     conversation=conversation)
     vep = _make_vep([held])
 
-    summary = _impl_pr_summary(vep, BOUNDARY)
+    summary = _impl_pr_summary(vep, BOUNDARY, NOW)
 
     assert len(summary) == 1
     entry = summary[0]
@@ -145,7 +145,7 @@ def test_impl_pr_summary_filters_to_current_release():
     abandoned = _make_pr(103, state="closed")
     vep = _make_vep([current_open, previous_merged, abandoned])
 
-    summary = _impl_pr_summary(vep, BOUNDARY)
+    summary = _impl_pr_summary(vep, BOUNDARY, NOW)
 
     assert [e["number"] for e in summary] == [101]
     assert summary[0]["blocking_labels"] == ["needs-rebase"]
@@ -154,7 +154,7 @@ def test_impl_pr_summary_filters_to_current_release():
     vep_all_previous = _make_vep([
         _make_pr(102, state="merged", merged_at=datetime(2026, 9, 1, tzinfo=UTC)),
     ])
-    assert _impl_pr_summary(vep_all_previous, BOUNDARY) == []
+    assert _impl_pr_summary(vep_all_previous, BOUNDARY, NOW) == []
 
 
 def _indexed_context(release_phase: str) -> dict:

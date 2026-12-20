@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from langchain_core.messages import BaseMessage
 from pydantic import AliasChoices, BaseModel, Field
@@ -320,6 +320,7 @@ class VEPState(TypedDict):
     sheet_config: dict[str, Any]  # Sheet configuration: sheet_id, create_new, sheet_name, etc.
     
     # Configuration flags
+    analysis_now: NotRequired[datetime | None]  # Clock analyze_combined measures ages and urgency against (tz-aware UTC). Replay pins it, unset means wall clock
     index_cache_minutes: int  # Maximum age of index cache in minutes
     one_cycle: bool  # Flag to indicate if the agent should run only one cycle
     _exit_after_sheets: bool | None  # Internal flag to signal exit after sheets update
