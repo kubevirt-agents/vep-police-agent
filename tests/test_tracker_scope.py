@@ -1097,7 +1097,7 @@ def test_llm_payload_carries_scope_facts_not_raw_comments():
     vep.scope = "out"
     vep.board_fields = {"body": "b", "fields": {"Status": "unset"},
                         "comments": COMMENTS_192, "impl_prs": []}
-    payload = analyze_module._vep_llm_payload(vep, "design", None)
+    payload = analyze_module._vep_llm_payload(vep, "design", None, now=datetime.now(UTC))
     assert payload["scope"] == "out"
     assert payload["owner_statements"][0]["author"] == "iholder101"
     assert "comments" not in payload["board_fields"]
@@ -1108,7 +1108,7 @@ def test_llm_payload_caps_owner_statements():
     vep.owner_statements = [
         _comment(f"author{n}", "2026-11-01T00:00:00Z", "x" * 700) for n in range(12)
     ]
-    payload = analyze_module._vep_llm_payload(vep, "design", None)
+    payload = analyze_module._vep_llm_payload(vep, "design", None, now=datetime.now(UTC))
     statements = payload["owner_statements"]
     assert len(statements) == 10
     assert [st["author"] for st in statements] == [f"author{n}" for n in range(2, 12)]

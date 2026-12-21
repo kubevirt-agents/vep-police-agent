@@ -97,7 +97,7 @@ def _days_since(timestamp: str | None, now: datetime) -> int | None:
     return max(0, (now - parsed).days)
 
 
-def _impl_pr_summary(vep, boundary: ReleaseBoundary | None) -> list[dict[str, Any]]:
+def _impl_pr_summary(vep, boundary: ReleaseBoundary | None, now: datetime) -> list[dict[str, Any]]:
     """Compact current-release impl-PR view for the design-phase LLM context.
 
     Full implementation_prs are stripped during design phase (implementation
@@ -106,7 +106,6 @@ def _impl_pr_summary(vep, boundary: ReleaseBoundary | None) -> list[dict[str, An
     stage from them (the STAGE GAP check) - the only design-phase use the
     prompt allows.
     """
-    now = datetime.now(UTC)
     summary = []
     for pr in _classify_effective_impl_prs(vep, boundary):
         conversation = pr.conversation or {}
@@ -376,7 +375,8 @@ def _related_line(related: RelatedVEP, computed: tuple[str | None, str | None] |
 
 
 def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None,
-                     computed_states: dict[int, tuple[str | None, str | None]] | None = None) -> dict[str, Any]:
+                     computed_states: dict[int, tuple[str | None, str | None]] | None = None,
+                     *, now: datetime) -> dict[str, Any]:
     """One VEP's analysis input: the model dump plus derived facts, minus
     data the LLM must not see.
 
@@ -411,7 +411,7 @@ def _vep_llm_payload(vep, release_phase: str, boundary: ReleaseBoundary | None,
     d["previous_release_work"] = _previous_release_work(vep, boundary)
     if release_phase == "design":
         d.pop("implementation_prs", None)
-        d["impl_pr_summary"] = _impl_pr_summary(vep, boundary)
+        d["impl_pr_summary"] = _impl_pr_summary(vep, boundary, now)
     attention = (vep.analysis or {}).get("attention") or {}
     if attention:
         d["computed_attention"] = {
@@ -633,7 +633,7 @@ def analyze_combined_node(state: VEPState) -> Any:
     # the code-only memory fetch_veps threads through, or a state-cache
     # warm start) is captured first - it feeds the hysteresis check in
     # code, never the prompt.
-    now = datetime.now(UTC)
+    now = state.get("analysis_now") or datetime.now(UTC)
     phase_facts = _phase_facts(indexed_context, release_deadlines, now)
     prev_attention: dict[int, dict[str, Any] | None] = {}
     computed_attention: dict[int, dict[str, Any]] = {}
@@ -962,7 +962,7 @@ and issue category - consolidate related issues into a single alert."""
 
         release_schedule = state.get("release_schedule")
         veps_data = [
-            {**_vep_llm_payload(vep, release_phase, boundary, computed_states),
+            {**_vep_llm_payload(vep, release_phase, boundary, computed_states, now=now),
              "fact_sheet": fact_sheets[vep.tracking_issue_id]}
             for vep in batch_veps
         ]
@@ -971,7 +971,7 @@ and issue category - consolidate related issues into a single alert."""
             "veps": veps_data,
             "release_schedule": release_schedule.model_dump(mode='json') if release_schedule else None,
             "current_release": state.get("current_release"),
-            "today": datetime.now(UTC).strftime("%Y-%m-%d"),
+            "today": now.strftime("%Y-%m-%d"),
             "phase_summary": phase_summary,
             "phase_risks": batch_phase_risks,
         }

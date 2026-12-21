@@ -456,7 +456,8 @@ def test_related_line_carries_this_cycles_computed_state():
 
     payload = analyze_module._vep_llm_payload(
         vep, "design", None,
-        {424251: ("needs_attention", "No maintainer engagement on the proposal for 45 days.")})
+        {424251: ("needs_attention", "No maintainer engagement on the proposal for 45 days.")},
+        now=datetime.now(UTC))
 
     assert payload["related_veps"] == [
         ('VEP 424251 "VEP 424251: Umbrella" (tracker #424252 names VEP 424251: "Parent VEP: #424251"): '

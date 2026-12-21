@@ -392,6 +392,14 @@ GitHub. `--frozen [INDEX_CACHE]` (default `cache/index_cache.json`) uses the
 cache at any age, exits if it cannot be loaded, and skips the live state lookup
 for impl PRs a tracker lists but the index lacks (they are dropped).
 
+The analysis clock is pinned to the state cache's saved timestamp, so replaying
+the same frozen state/index pair computes the same urgency levels before the
+LLM step on any day (the LLM's adjustments and comments still vary run to
+run). `--now TIMESTAMP` overrides the clock (ISO 8601, a date-only value means
+00:00 UTC). Reproducibility holds with `--frozen` - without it a stale index
+cache is rebuilt from live GitHub and impl PRs the index lacks get a live
+state lookup, mixing today's data into the pinned clock.
+
 Prints a per-VEP table (number, urgency, comment) plus wall time per batch,
 writes `{number: {urgency, comment, attention_level, ...}}` to `--out`, and
 the would-be board fields to `--board-fields` (default `output/board_fields.json`).

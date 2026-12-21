@@ -12,7 +12,7 @@ the computed verdict, and the LLM payload carries the computed level but
 never the prior analysis.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -497,3 +497,42 @@ def test_prompt_carries_the_level_protocol():
         assert protocol in prompt
     assert "owner to confirm v1.11 or drop it" in prompt
     assert "<current release>" not in prompt
+
+
+def test_analysis_now_pins_the_computed_clock():
+    # Replaying a frozen cache on a later day must compute the same verdict
+    # as on the save day: state["analysis_now"] pins every clock the node
+    # reads. The never-reviewed proposal was pushed 5 days before the pinned
+    # date. Against the pinned clock its reviewer wait is 5 days (ok), while
+    # the wall clock, months later, would read ~300 days without maintainer
+    # engagement (needs_attention).
+    pinned = datetime(2026, 3, 1, tzinfo=UTC)
+    pushed = (pinned - timedelta(days=5)).isoformat()
+    # Legacy conversation shape (no waiting_on/waiting_days): the reviewer
+    # wait derives from last_commit_pushed_at against the clock.
+    proposal = PRInfo(number=101, title="proposal", url="https://example.com/101",
+                      state="open", created_at=pinned, updated_at=pinned,
+                      author="author1", conversation={"last_commit_pushed_at": pushed})
+    impl = PRInfo(number=201, title="impl", url="https://example.com/201",
+                  state="open", created_at=pinned, updated_at=pinned,
+                  author="author1", conversation={"last_commit_pushed_at": pushed})
+    vep = _make_vep(19, "vep-0019")
+    vep.enhancement_prs = [proposal]
+    vep.implementation_prs = [impl]
+    captured = {}
+
+    def fake_invoke(op_name, batch_context, system_prompt, user_prompt, response_model, use_tools=False):
+        captured["batch_context"] = batch_context
+        return AnalyzeAttentionResponse()
+
+    context = {**_indexed_context(), "release_phase": "design"}
+    with patch("nodes.analyze_combined.create_indexed_context", return_value=context), \
+         patch("nodes.analyze_combined.invoke_llm_check", side_effect=fake_invoke):
+        analyze_combined_node({"veps": [vep], "last_check_times": {}, "analysis_now": pinned})
+
+    attention = vep.analysis["attention"]
+    assert attention["computed_level"] == "ok"
+    assert attention["attention_level"] == "ok"
+    assert captured["batch_context"]["today"] == "2026-03-01"
+    summary = captured["batch_context"]["veps"][0]["impl_pr_summary"]
+    assert [e["days_since_last_commit"] for e in summary] == [5]
