@@ -67,7 +67,7 @@ twice each, and diff the SUMMARY lines.
 
 | Metric | Baseline |
 |---|---|
-| Urgency agreement | 50/85 |
+| Urgency agreement | 46/85 |
 | RED precision / recall | 11/34, 11/12 |
 | Proposal PRs exact | 80/85 |
 | Impl PRs exact | 75/85 lenient, 72/85 strict |
