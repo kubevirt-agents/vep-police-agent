@@ -305,10 +305,10 @@ class VEPState(TypedDict):
     next_tasks: list[str]  # Tasks the scheduler should run next
 
     # State management
-    alerts: Annotated[list[dict[str, Any]], concat_list_reducer]  # Alerts queued for notification (deadline warnings, compliance issues, etc.) - concatenated from parallel nodes
+    alerts: Annotated[list[dict[str, Any]], concat_list_reducer]  # Alerts queued for notification (deadline warnings, compliance issues, etc.) - reset by fetch_veps at the start of each cycle, analyze_combined appends the cycle's findings
     alert_summary_text: str | None  # Human-readable summary text for email alerts
     board_hygiene: list[str]  # Board hygiene digest lines from fetch_veps (human fields, release team)
-    general_insights: Annotated[list[str], concat_list_reducer]  # General insights and patterns across all VEPs (overall release health, trends, cross-VEP patterns) - each insight as a separate string
+    general_insights: list[str]  # General insights and patterns across all VEPs (overall release health, trends, cross-VEP patterns) - each insight as a separate string
     vep_summary_table: list[dict[str, Any]]  # Per-VEP summary table (urgency, status, PR links) built by analyze_combined
     detected_changes: dict[str, Any] | None  # Changes detected vs previous run (from detect_changes node)
     sheets_need_update: bool  # Flag indicating Google Sheets needs syncing

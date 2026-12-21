@@ -301,7 +301,7 @@ class TestIndexIncompleteAlert:
 
         result = fetch_veps_module.fetch_veps_node({})
 
-        (alert,) = result["alerts"]
+        (alert,) = result["alerts"].value
         assert alert["vep_id"] == 0
         assert alert["vep_name"] == "general"
         assert alert["severity"] == "high"
@@ -324,7 +324,7 @@ class TestIndexIncompleteAlert:
 
         result = fetch_veps_module.fetch_veps_node({})
 
-        assert not result.get("alerts")
+        assert result["alerts"].value == []
 
 
 class TestMcpFallbackWhenGraphqlFails:
