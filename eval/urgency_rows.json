@@ -19,22 +19,17 @@
     "design_yellow_no_proposal_owner_active": {
       "level": "YELLOW",
       "row": "Design: no proposal for the targeted stage yet, owner active",
-      "veps": [321, 41]
+      "veps": [321, 41, 401]
     },
     "design_yellow_undeclared_open": {
       "level": "YELLOW",
-      "row": "Design: UNDECLARED with something open (unanswered ping, open PR, pending decision, Alpha for more than 2 releases)",
-      "veps": [10, 45, 69, 80, 97, 108, 115, 118, 144, 161, 254, 259, 266, 362, 525]
+      "row": "Design: UNDECLARED with something open (unanswered ping, open proposal PR, pending decision, Alpha for more than 2 releases)",
+      "veps": [10, 45, 69, 97, 108, 115, 118, 144, 161, 254, 259, 266, 362, 525, 25]
     },
     "design_yellow_reviewer_wait": {
       "level": "YELLOW",
       "row": "Design: proposal waiting on reviewers 7-21 days",
-      "veps": [31, 172, 246, 248, 285, 507]
-    },
-    "design_yellow_only_approval": {
-      "level": "YELLOW",
-      "row": "Design: only the final approval remains",
-      "veps": [419]
+      "veps": [31, 172, 246, 248, 285, 507, 379, 416]
     },
     "design_yellow_author_turn": {
       "level": "YELLOW",
@@ -46,20 +41,20 @@
       "row": "Design: stage gap, or a second attempt after a revert",
       "veps": [24, 183, 371]
     },
-    "design_yellow_approved_impl_blocked": {
+    "design_yellow_approved_stalled": {
       "level": "YELLOW",
-      "row": "Design: design approved, implementation blocked",
-      "veps": [379, 416]
+      "row": "Design: design approved yet stalled",
+      "veps": []
     },
     "design_green_healthy": {
       "level": "GREEN",
-      "row": "Design: design approved and progressing, proposal young, or progressing with a named next step",
-      "veps": [287, 392, 401, 342, 434, 538, 207, 21, 111]
+      "row": "Design: design approved and progressing, proposal young, or only the final approval remains",
+      "veps": [287, 392, 342, 434, 538, 207, 21, 111, 265, 419]
     },
     "design_green_undeclared_nothing_open": {
       "level": "GREEN",
       "row": "Design: UNDECLARED with nothing open",
-      "veps": [76, 90]
+      "veps": [76, 90, 80]
     },
     "design_green_out": {
       "level": "GREEN",
@@ -76,9 +71,9 @@
       "row": "Implementation: blocked on the author 14+ days within 30 days of Code Freeze",
       "veps": []
     },
-    "implementation_red_missed_ef": {
+    "past_vep_freeze_red_missed": {
       "level": "RED",
-      "row": "Implementation: impl active on a design that missed VEP Freeze",
+      "row": "Past VEP Freeze (any later phase, Code Freeze window included): no VEP PR merged by VEP Freeze and no exception - outranks the freeze-window rows",
       "veps": []
     },
     "implementation_yellow_next_actor": {
