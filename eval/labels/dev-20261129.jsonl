@@ -3,13 +3,13 @@
 {"vep": 17, "in_eval": true, "status": null, "correct_urgency": "GREEN", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 21, "in_eval": true, "status": "Tracked", "correct_urgency": "GREEN", "proposal_prs": [529], "impl_prs": [17878], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 24, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
-{"vep": 25, "in_eval": true, "status": null, "correct_urgency": "GREEN", "proposal_prs": [], "impl_prs": [18725, 18750, 19457, 19478, 19708], "impl_prs_alt": [], "comment_factual_error": true}
+{"vep": 25, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [], "impl_prs": [18725, 18750, 19457, 19478, 19708], "impl_prs_alt": [], "comment_factual_error": true}
 {"vep": 31, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "YELLOW", "proposal_prs": [520], "impl_prs": [19599], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 41, "in_eval": true, "status": null, "correct_urgency": "RED", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 45, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [46], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
 {"vep": 69, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 76, "in_eval": true, "status": null, "correct_urgency": "GREEN", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
-{"vep": 80, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [], "impl_prs": [17638], "impl_prs_alt": [], "comment_factual_error": false}
+{"vep": 80, "in_eval": true, "status": null, "correct_urgency": "GREEN", "proposal_prs": [], "impl_prs": [17638], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 82, "in_eval": true, "status": null, "correct_urgency": "RED", "proposal_prs": [311], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 90, "in_eval": true, "status": null, "correct_urgency": "GREEN", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
 {"vep": 97, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
@@ -43,7 +43,7 @@
 {"vep": 254, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [255], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
 {"vep": 256, "in_eval": true, "status": null, "correct_urgency": "GREEN", "proposal_prs": [545], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
 {"vep": 259, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [260], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
-{"vep": 265, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "YELLOW", "proposal_prs": [523], "impl_prs": [17685, 19189, 19190, 20041], "impl_prs_alt": [], "comment_factual_error": false}
+{"vep": 265, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "GREEN", "proposal_prs": [523], "impl_prs": [17685, 19189, 19190, 20041], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 266, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [], "impl_prs": [19061], "impl_prs_alt": [], "comment_factual_error": true}
 {"vep": 285, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "YELLOW", "proposal_prs": [528], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 287, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "GREEN", "proposal_prs": [524], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
@@ -63,11 +63,11 @@
 {"vep": 389, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "RED", "proposal_prs": [390], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 392, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "GREEN", "proposal_prs": [537], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 399, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
-{"vep": 401, "in_eval": true, "status": null, "correct_urgency": "GREEN", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
+{"vep": 401, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 403, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [404], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
 {"vep": 416, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "YELLOW", "proposal_prs": [527], "impl_prs": [18750], "impl_prs_alt": [[]], "comment_factual_error": true}
 {"vep": 418, "in_eval": true, "status": null, "correct_urgency": "RED", "proposal_prs": [], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": false}
-{"vep": 419, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "YELLOW", "proposal_prs": [420], "impl_prs": [18652], "impl_prs_alt": [], "comment_factual_error": true}
+{"vep": 419, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "GREEN", "proposal_prs": [420], "impl_prs": [18652], "impl_prs_alt": [], "comment_factual_error": true}
 {"vep": 422, "in_eval": true, "status": "Proposed for consideration", "correct_urgency": "RED", "proposal_prs": [423], "impl_prs": [19359], "impl_prs_alt": [], "comment_factual_error": false}
 {"vep": 426, "in_eval": false, "status": "Removed from Milestone", "correct_urgency": null, "proposal_prs": null, "impl_prs": null, "impl_prs_alt": [], "comment_factual_error": null}
 {"vep": 427, "in_eval": true, "status": null, "correct_urgency": "YELLOW", "proposal_prs": [428], "impl_prs": [], "impl_prs_alt": [], "comment_factual_error": true}
