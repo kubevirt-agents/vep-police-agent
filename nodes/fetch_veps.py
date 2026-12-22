@@ -28,6 +28,8 @@ import re
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
+from langgraph.types import Overwrite
+
 from config import get_release_team_logins
 from config.config import (
     AGENT_BOARD_FIELDS,
@@ -1460,5 +1462,8 @@ def fetch_veps_node(state: VEPState) -> Any:
         "next_tasks": next_tasks,
         "sheets_need_update": True,
         "board_hygiene": board_hygiene,
-        **({"alerts": index_alerts} if index_alerts else {}),
+        # Overwrite bypasses the concat reducer: the alerts list is replaced
+        # at the start of each cycle instead of appending to the accumulated
+        # one.
+        "alerts": Overwrite(index_alerts),
     }

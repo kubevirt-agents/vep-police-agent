@@ -26,7 +26,7 @@ def save_state_cache_node(state: VEPState) -> Any:
     - release_schedule: ReleaseSchedule object
     - current_release: Current release string
     - general_insights: List of insights from analysis
-    - alerts: List of alert dicts
+    - alerts: List of alert dicts (saved for the history snapshots detect_changes diffs, not restored by --use-state-cache)
 
     --veps subset runs write to a separate cache file and skip the history
     snapshot, so the next full run does not diff against a subset state.

@@ -70,7 +70,6 @@ def load_state_cache(cache_file: Path | None = None) -> dict[str, Any] | None:
             "release_schedule": release_schedule,
             "current_release": cached.get("current_release"),
             "general_insights": cached.get("general_insights", []),
-            "alerts": cached.get("alerts", []),
             "timestamp": cached.get("timestamp"),
         }
 
@@ -597,7 +596,6 @@ def main():
             initial_state["release_schedule"] = cached_state.get("release_schedule")
             initial_state["current_release"] = cached_state.get("current_release")
             initial_state["general_insights"] = cached_state.get("general_insights", [])
-            initial_state["alerts"] = cached_state.get("alerts", [])
             log(f"State cache merged: {len(initial_state['veps'])} VEPs loaded", node="main")
         else:
             log("No valid state cache found, will run full pipeline", node="main", level="WARNING")
